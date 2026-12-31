@@ -1,8 +1,10 @@
 # 光线重构 · Light Reconstruction
 
-MHGUXX-Relink 光照试玩版 0.5.0
+MHGUXX-Relink 光照试玩版 0.5.1
 
 适用于 Windows x64、MHGU 1.4.0 和 Relink 1.1-preview 游戏数据。请使用本包配套的 Relink 宿主。光照由 Runtime Mod 的 Lua 设置、GLSL 与宿主 Vulkan 渲染路径实现，无需 Forge 插件、NRO 或其他 Mod。宿主自带的 Forge 组件仍可能启动。
+
+0.5.1 更新开源许可，使用与 0.5.0 相同的渲染和默认设置。
 
 ## 0.5.0 的变化
 
@@ -67,6 +69,12 @@ RTX 5070 Ti Laptop，Vulkan，2560×1600 内部渲染，SDR，FXAA 开，MSAA �
 表中两版均关闭 RTX。0.5.0 开启 RTX 且使用精细档时，集会所测得 6.43 ms。以上为特定视角的短时采样，无法代表整场平均帧率。
 
 在离线集会所从入口走向广场与摊位并转动镜头，关闭 RTX 后抵达集会所的 6,910 帧中有 2,348 帧由补充路径完成合成。开启 RTX 后另测 4,839 帧，其中 1,415 帧使用补充路径。两次均未记录漏合成或重复合成。另测了雪山、GI 与 RTX 分屏、恢复默认、关闭总开关、模拟无光追设备、4× MSAA 跳过和着色器错误回退。Windows Lua 5.4 运行时回归通过 2,996 项。
+
+## 许可
+
+光线重构的 Lua、GLSL、启动、打包与回归脚本采用 GNU GPL v3.0（GPL-3.0-only）。Copyright (C) 2026–2027 Daze。 [Mod 许可证](LICENSE)
+
+Relink 宿主及其补丁沿用上游木兰宽松许可证第 2 版（MulanPSL-2.0）。 [Relink 许可证](LICENSE-RELINK) · [第三方声明](THIRD_PARTY_NOTICES)
 
 ## 本地开发
 

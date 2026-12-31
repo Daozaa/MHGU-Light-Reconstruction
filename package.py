@@ -7,7 +7,7 @@ import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 HERE = Path(__file__).resolve().parent
-STEM = "MHGUXX_Light_Reconstruction_v0.5.0_Relink_Win64"
+STEM = "MHGUXX_Light_Reconstruction_v0.5.1_Relink_Win64"
 MOD = "runtime_mods/diffuse-gi/"
 FILES = [MOD + x for x in ("mod.ini", "main.lua", "shaders/scene.normal.glsl", "shaders/scene.half.glsl", "shaders/scene.mix.glsl")]
 HOST = [
@@ -59,8 +59,14 @@ def main():
         git("apply", "--check", "--cached", str(HERE / "host.patch"))
     mod = {name: (HERE / name).read_bytes() for name in FILES}
     cmd = (HERE / "Play-DiffuseGI.cmd").read_text(encoding="ascii").replace("\n", "\r\n").encode("ascii")
-    common = {"README.md": (HERE / "README.md").read_bytes(), "LICENSE": (repo / "LICENSE").read_bytes(),
-              "THIRD_PARTY_NOTICES": (repo / "THIRD_PARTY_NOTICES").read_bytes()}
+    relink_notices = (repo / "THIRD_PARTY_NOTICES").read_bytes()
+    relink_notices = relink_notices.replace(b"MEKCCK; see LICENSE.", b"MEKCCK; see LICENSE-RELINK.", 1)
+    common = {
+        "README.md": (HERE / "README.md").read_bytes(),
+        "LICENSE": (HERE / "LICENSE").read_bytes(),
+        "LICENSE-RELINK": (repo / "LICENSE").read_bytes(),
+        "THIRD_PARTY_NOTICES": relink_notices,
+    }
     prefix = "DiffuseGI-Preview/"
     preview = {prefix + name: data for name, data in {**common, **mod}.items()}
     preview[prefix + "mhguxx-relink.exe"] = (repo / "build/mhguxx-relink.exe").read_bytes()
