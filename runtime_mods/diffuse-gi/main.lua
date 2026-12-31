@@ -1,0 +1,46 @@
+-- The order in F1 is independent of the parameter slots in scene.half.glsl.
+local function slider(slot, label, value, lo, hi, step, help)
+    rm.setting_float { id='scene_'..slot, label=label, default=value,
+        min=lo, max=hi, step=step, help=help or '' }
+end
+rm.setting_bool { id='scene_enabled', label='全局光照', default=true,
+    help='光照总开关。需要配套的 Relink 试玩版，使用 Vulkan，关闭 MSAA。' }
+rm.setting_action { id='restore', label='恢复默认光照', help='仅重置本模组。选保存后下次启动仍生效。',
+    fn=function()
+        rm.reset_settings()
+        rm.notify('光线重构', '已恢复默认光照，保存后下次启动仍生效。')
+    end }
+rm.setting_choice { id='scene_16', label='光照风格', default='自然',
+    choices={'暖阳','晴空','暮色','自然'}, help='自然保留游戏本色，暖阳增加冷暖变化，晴空提高主光，暮色使用低角度橙色主光。' }
+slider(21,'主光旋转角度',150,-180,180,5,'改变主光与阴影的方向，单位为度。游戏原有的烘焙光照仍会保留。')
+slider(17,'主光强度',1.05,0,1.5,0.05,'按表面朝向改变光照。光源固定在世界空间，转动镜头时保持方向。')
+slider(24,'明暗对比',1.0,0,2,0.05,'调节同一物件上亮面与暗面的层次。保留原有光照和颜色。')
+slider(23,'法线平滑',1.20,0,2,0.05,'增大曲面拟合范围，缓和低多边形的棱角。只影响光照，保留原贴图。')
+slider(19,'材质细节',0.45,0,1.5,0.05,'调节表面纹理的局部明暗细节。')
+rm.setting_choice { id='scene_4', label='光照显示', default='合成',
+    choices={'合成','仅间接光','仅遮蔽','左原图 · 右合成','表面法线','仅反射','光追命中','阴影分布'},
+    help='遮蔽和阴影越亮表示越强。间接光和反射已放大。光追命中只显示硬件射线读到的颜色。' }
+rm.setting_bool { id='scene_25', label='GI 左右对比', default=false,
+    help='合成模式下左侧关 GI，右侧开 GI。两侧使用相同的主光、AO、反射与雾效。优先于 RTX 左右对比。' }
+rm.setting_choice { id='scene_5', label='采样质量', default='均衡',
+    choices={'性能','均衡','精细'} }
+rm.setting_bool { id='scene_7', label='RTX 硬件光追（实验）', default=false,
+    help='增加硬件光追软阴影和远距离遮蔽，增强间接光。使用当前可见几何，不支持时自动回退。' }
+rm.setting_bool { id='scene_22', label='RTX 左右对比', default=false,
+    help='请先开启 RTX 并选择合成。左侧为常规光照，右侧为 RTX，同帧对比。' }
+slider(20,'RTX 体积光',0.10,0,1.5,0.05,'采样相机到表面之间的阳光可见性，产生体积光和阴影。设为 0 可降低光追耗时。')
+slider(18,'RTX 软阴影',0.80,0,1,0.05,'开启硬件光追后生效。用阴影分布视图可观察遮挡区域。')
+slider(13,'光追混合比例',0.70,0,1,0.05,'只在硬件光追开启时生效。')
+slider(0,'间接光强度',1.85,0,4,0.05,'增强附近受光表面照向背光面的漫反射。设为 0 关闭间接光。')
+slider(1,'间接光半径',480,30,800,10,'扩大可参与反弹的表面范围，包含地面和远处的墙面。')
+slider(2,'颜色反弹',1.10,0,2,0.05)
+rm.setting_bool { id='scene_14', label='AO 环境光遮蔽', default=true }
+slider(3,'AO 遮蔽强度',0.95,0,1.5,0.05)
+slider(8,'AO 遮蔽半径',150,20,360,10,'小半径强调脚底和物体缝隙，大半径扩大阴影范围。')
+rm.setting_bool { id='scene_15', label='SSR 屏幕空间反射', default=true }
+slider(6,'SSR 反射强度',0.90,0,2,0.05)
+slider(9,'SSR 表面粗糙度',0.40,0,1,0.05,'提高粗糙度可以弱化倒影、扩大模糊范围。')
+slider(11,'定向接触阴影',0.35,0,0.7,0.025,'屏幕空间近距离阴影，与主光方向一致。')
+slider(10,'高光柔晕',0.05,0,0.6,0.025,'在明亮区域周围加入柔和的光晕。')
+slider(12,'远景空气透视',0.10,0,0.35,0.025,'随距离逐渐增强，覆盖中景、远山和天际。设为 0 关闭。')
+rm.log('info', 'Diffuse GI 0.5.0 controls ready. Scene FX 5 / Vulkan / MSAA off.')

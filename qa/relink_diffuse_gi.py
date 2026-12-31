@@ -1,0 +1,245 @@
+"""Run a hidden, offline Relink session with a disposable save and explicit mod list."""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "src/MHGU_Diffuse_GI/mhguxx-relink/runtime_mods/diffuse-gi"
+BASE = ROOT / "build/relink-gi-main/build"
+FIXTURE = ROOT / "qa/runs/wardrobe-picker-20261227-150550"
+GAME = Path("D:/MHGU/Windows-MHGUXX-Relink")
+
+
+def run(a):
+    out = ROOT / "qa/runs" / ("gi-" + a.tag + "-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+    print(out, flush=True)
+    out.mkdir()
+    for folder in ("save/save_0", "runtime_mods", "mods", "engine_modules"):
+        (out / folder).mkdir(parents=True)
+    if a.snapshot:
+        shutil.copytree(a.fixture / "save/save_0", out / "save/save_0", dirs_exist_ok=True)
+    else:
+        shutil.copy2(a.fixture / "save/save_0/system", out / "save/save_0/system")
+    if a.cache:
+        shutil.copytree(a.cache / "spirv", out / "cache/spirv")
+    ini = (a.fixture / "mhguxx-relink.ini").read_bytes().replace(b"BackgroundInput = On", b"BackgroundInput = Off")
+    (out / "mhguxx-relink.ini").write_bytes(ini)
+    target = out / "runtime_mods/diffuse-gi"
+    ids = []
+    if a.snapshot:
+        for line in (a.fixture / "runtime_mods/enabled.txt").read_text(encoding="utf-8-sig").splitlines():
+            if line and not line.startswith("#") and line != "diffuse-gi" and Path(line).name == line:
+                shutil.copytree(a.fixture / "runtime_mods" / line, target.parent / line)
+                ids.append(line)
+    if a.compat:
+        for name in ("anime-toon", "better-camera", "hunter-wardrobe", "yukumo-hall"):
+            src = a.game / "runtime_mods" / name
+            dest = target.parent / name
+            dest.mkdir()
+            for f in src.iterdir():
+                if f.name == "mod.ini" or f.suffix in (".dll", ".arc", ".gmd"):
+                    shutil.copy2(f, dest)
+                if f.name == "defaults":
+                    shutil.copytree(f, dest / "defaults")
+            ids.append(name)
+    if not a.stock:
+        shutil.copytree(a.source, target)
+        ids.append("diffuse-gi")
+        if a.config:
+            (target / "config.ini").write_text("\n".join(a.config) + "\n", encoding="utf-8")
+        if a.reset:
+            # Instrument only this run's Lua copy. Exercise the actual F1 callback in a running scene.
+            lua = target / "main.lua"
+            source = lua.read_text(encoding="utf-8")
+            source = source.replace("rm.setting_action { id='restore'", "local restore = { id='restore'", 1)
+            source += """
+rm.setting_action(restore)
+rm.event('host.frame',function()
+    if rm.input_pressed('Pad X') then
+        restore.fn()
+        assert(not rm.config_get_bool('scene_7'))
+        assert(not rm.config_get_bool('scene_25'))
+        assert(math.abs(rm.config_get_float('scene_0') - 1.85) < 0.001)
+        assert(math.abs(rm.config_get_float('scene_12') - 0.10) < 0.001)
+        assert(rm.config_get_choice('scene_4') == '合成')
+        assert(rm.config_get_choice('scene_16') == '自然')
+        assert(math.abs(rm.config_get_float('scene_23') - 1.2) < 0.001)
+        assert(math.abs(rm.config_get_float('scene_24') - 1.0) < 0.001)
+        assert(rm.config_get_bool('scene_14') and rm.config_get_bool('scene_15'))
+        rm.log('info','Scene defaults restored')
+    end
+end)
+"""
+            lua.write_text(source, encoding="utf-8")
+        if a.invalid or a.invalid_normal:
+            bad = "scene.normal.glsl" if a.invalid_normal else "scene.mix.glsl"
+            (target / "shaders" / bad).write_text("vec4 relink_filter(ivec2 p){return bad_code;}\n")
+    (target.parent / "enabled.txt").write_text("\n".join(ids) + "\n")
+    ctrl = out / "control.txt"
+    ctrl.touch()
+    log = out / "log.txt"
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("MHGU_")}
+    env.update(MHGU_HOME=str(out), MHGU_SAVE_DIR=str(out / "save"), MHGU_DATA_DIR=str(a.game / "data"),
+               MHGU_MODS_DIR=str(out / "mods"), MHGU_RUNTIME_MODS_DIR=str(out / "runtime_mods"),
+               MHGU_ENGINE_MODULES_DIR=str(out / "engine_modules"), MHGU_CONTROL=str(ctrl),
+               MHGU_PAD="__script_only_controller__", MHGU_HIDDEN="1", MHGU_NO_AUDIO="1",
+               MHGU_LDN_SERVER="Off", MHGU_WINDOW=a.size, MHGU_RENDER=a.size, MHGU_MSAA=str(a.msaa),
+               MHGU_NO_PREWARM="1", MHGU_QUICKHUNT=a.scene, MHGU_SYNC_SHADERS="1", MHGU_VK_STATS="1")
+    if a.trace or a.walk_hub:
+        env["MHGU_SCENE_FILTER_TRACE"] = "1"
+    if a.camera_log:
+        env["MHGU_SCENE_CAMERA_LOG"] = "1"
+    if a.no_ray_query:
+        env["MHGU_VK_NO_RAY_QUERY"] = "1"
+    if a.area:
+        env["MHGU_START_AREA"] = a.area
+
+    def read():
+        return log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+
+    def wait(line, limit=80):
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            s = read()
+            if proc.poll() is not None or "FATAL:" in s or "[crash]" in s:
+                raise RuntimeError(f"Exit {proc.returncode}\n" + s[-900:])
+            if line in s:
+                return
+            time.sleep(.1)
+        raise TimeoutError(line + "\n" + read()[-600:])
+
+    def send(cmd):
+        with ctrl.open("a", encoding="ascii") as stream:
+            stream.write(cmd + "\n")
+
+    def shot(name):
+        send("shot " + name)
+        wait(f"saved shots/{name}.png", 15)
+
+    with (out / "stdout.txt").open("wb") as stream:
+        proc = subprocess.Popen([a.host / "mhguxx-relink.exe"], cwd=out, env=env,
+                                stdout=stream, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            wait("[quickhunt] in town" if a.scene == "town" else "[prompts] context: hunt")
+            time.sleep(a.delay)
+            if a.visit:
+                # World Map in the disposable save. Use the offline Hub row.
+                wait("[discord] town ", 8)
+                town = int(re.findall(r"\[discord\] town (\d+)", read())[-1])
+                if town != a.visit_id:
+                    cols = {4: 3, 1: 0, 0: 1}
+                    if town not in cols:
+                        raise ValueError("Start in Bherna, Yukumo or the Hub")
+                    send("X 6")
+                    time.sleep(.65)
+                    steps = cols[a.visit_id]-cols[town]
+                    for _ in range(abs(steps)):
+                        send("RIGHT 6" if steps>0 else "LEFT 6")
+                        time.sleep(.24)
+                    send("A 6")
+                    time.sleep(.53)
+                    if a.visit == "hub":
+                        send("DOWN 6")
+                        time.sleep(.27)
+                    send("A 6")
+                    time.sleep(3.1)
+                    shot("arrival")
+                    wait("[discord] town " + str(a.visit_id), 6)
+            if a.profile:
+                for _ in range(3):
+                    send("gpuprof")
+                    time.sleep(.45)
+            shot("scene")
+            if a.walk_hub:
+                # At the entrance translucent draws are always present. Walk deep
+                # into the plaza and across the counter where they disappear.
+                path = ("STICK_UP 487", "STICK_UP 405", "STICK_UPLEFT 440", "STICK_LEFT 502",
+                        "STICK_RIGHT 436", "STICK_RIGHT 525", "STICK_DOWN 430", "STICK_DOWNLEFT 432",
+                        "STICK_UPRIGHT 554", "RSTICK_RIGHT 441", "STICK_UP 540", "STICK_DOWN 510")
+                for i, action in enumerate(path):
+                    send(action)
+                    time.sleep(2.2)
+                    shot("walk"+str(i))
+                time.sleep(.3)
+            if a.reset:
+                send("X 8")
+                wait("Scene defaults restored", 8)
+                wait("scene ray query off", 8)
+                time.sleep(.35)
+                shot("restored")
+            if a.dump:
+                send("dump")
+                wait("[dump] frame 0 done", 35)
+            if a.move:
+                send("STICK_UP 50")
+                time.sleep(1.5)
+                shot("move")
+                send("PLUS 4")
+                time.sleep(1.0)
+                shot("menu")
+            s = read()
+            print("\n".join(x for x in s.splitlines() if any(k in x for k in
+                  ("[shader-mod]", "[rm:diffuse-gi]", "Runtime Mods summary", "[crash]", "shader error", "failed to load"))))
+            if not a.stock:
+                assert "registered scene filter" in s
+                expect = not (a.invalid or a.invalid_normal or a.msaa > 1 or "scene_enabled=false" in a.config)
+                assert ("scene filter applied" in s) == expect
+                if a.profile:
+                    assert ("Runtime Mod scene filter" in s) == expect, "Verify the current scene, not only the first village"
+                if a.invalid or a.invalid_normal:
+                    assert "scene filter unavailable" in s
+                if expect and (target / "shaders/scene.normal.glsl").exists():
+                    assert "normals 1" in s
+                if expect and a.legacy:
+                    assert "normals 0" in s
+                wants_rt = "scene_7=true" in a.config and expect
+                assert ("scene ray query active" in s) == (wants_rt and not a.no_ray_query)
+                if wants_rt and a.no_ray_query:
+                    assert "ray query unavailable, using screen-space lighting" in s
+                if a.walk_hub and expect:
+                    section = s.split("saved shots/scene.png")[-1]
+                    events = re.findall(r"\[scene-trace\] applied f=(\d+) .*?opaque=(\d)", section)
+                    frames = [int(f) for f, _ in events]
+                    opaque = sum(int(o) for _, o in events)
+                    assert frames and opaque > 0, "Exercise the opaque-only Hub view"
+                    assert frames == list(range(frames[0], frames[-1]+1)), "Skipped or repeated lighting pass"
+                    print(f"Hub: {len(frames)} consecutive frames, {opaque} opaque-only frames")
+                assert "[crash]" not in s and "FATAL:" not in s
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=12)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("tag")
+    p.add_argument("--scene", default="town")
+    p.add_argument("--area")
+    p.add_argument("--cache", type=Path)
+    p.add_argument("--size", default="1280x720")
+    p.add_argument("--msaa", type=int, default=1)
+    p.add_argument("--delay", type=float, default=2.0)
+    p.add_argument("--config", action="append", default=[])
+    p.add_argument("--visit", choices=("hub","bherna"))
+    p.add_argument("--walk-hub", action="store_true")
+    p.add_argument("--trace", action="store_true")
+    p.add_argument("--camera-log", action="store_true")
+    p.add_argument("--no-ray-query", action="store_true")
+    p.add_argument("--legacy", action="store_true", help="Check a legacy two-pass source with the new host")
+    p.add_argument("--invalid-normal", action="store_true", help="Verify normal prepass failure handling")
+    p.add_argument("--reset", action="store_true", help="Test the Lua reset callback with --config scene_7=true")
+    for k in ("dump", "stock", "invalid", "move", "compat", "profile", "snapshot"):
+        p.add_argument("--" + k, action="store_true")
+    for k, default in (("game", GAME), ("source", SOURCE), ("host", BASE), ("fixture", FIXTURE)):
+        p.add_argument("--" + k, type=lambda v: Path(v).resolve(), default=default)
+    args = p.parse_args()
+    if args.walk_hub:
+        args.visit = "hub"
+    args.visit_id = 0 if args.visit == "hub" else 1
+    run(args)
