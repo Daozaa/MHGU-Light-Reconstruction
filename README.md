@@ -1,12 +1,31 @@
 # 光线重构 · Light Reconstruction
 
-MHGUXX-Relink 光照试玩版 0.6.0
+MHGUXX-Relink 运行时模组 · 0.6.1
 
-适用于 Windows x64、MHGU 1.4.0 和 Relink 1.1-preview 游戏数据。请使用本包配套的 Relink 宿主。光照由 Runtime Mod 的 Lua 设置、GLSL 与宿主 Vulkan 渲染路径实现，无需 Forge 插件、NRO 或其他 Mod。宿主自带的 Forge 组件仍可能启动。
+适用于 Windows x64、MHGU 1.4.0 和 Vulkan。光照由 Runtime Mod 的 Lua、GLSL 与 Relink 场景滤镜实现，无需 Forge 插件。景深默认关闭。
+
+## 安装与启动
+
+关闭游戏，按当前 Relink 版本从 [v0.6.1 发布页](https://github.com/Daozaa/MHGU-Light-Reconstruction/releases/tag/v0.6.1) 选一个包。
+
+- **宿主已有场景滤镜**：将 `RuntimeMod.zip` 解压到游戏的 `runtime_mods` 文件夹。
+- **官方 Windows `1.1-preview`**：备份游戏目录的 `mhguxx-relink.exe`，将 `Upgrade_Win64.zip` 解压到游戏目录并覆盖 EXE。一次解压即可安装宿主和模组。此包适配官方 Windows `1.1-preview` 的配套游戏库。
+
+解压后确认文件路径为 `runtime_mods/diffuse-gi/mod.ini`。同目录的旧 `config.ini` 会保留。通过原来的快捷方式或 `mhguxx-relink.exe` 启动，模组随游戏加载。若曾在 F1 中停用它，重新启用后重启。使用 Vulkan，并在图形设置关闭 MSAA。
+
+在 **F1 → 模组 → Runtime-Mod → 光线重构 → 设置** 中调节。选择“光照显示 → 左原图 · 右合成”可同帧对比，选“合成”恢复正常显示。点击“恢复默认光照”可把本模组参数恢复到默认值，选“保存”后下次启动仍生效。
+
+| Relink 宿主 | 光照 | 景深 |
+| --- | --- | --- |
+| 官方 `1.1-preview` 原始 EXE | 需安装宿主升级包 | 需安装宿主升级包 |
+| 合入 Relink #106 的构建 | 支持 | 需要场景后处理接口 |
+| 本发布的 Scene FX 7 宿主，或合入 [Relink #111](https://github.com/MHRelink/MHGUXX-Relink/pull/111) 的构建 | 支持 | 支持，默认关闭 |
+
+旧版 `Play-DiffuseGI.cmd` 使用独立的 `DiffuseGI-Preview` 试玩目录。本版从常用游戏入口启动，沿用该入口的存档路径。需要迁移试玩存档时，请先分别备份两套进度。可从旧试玩目录的 `runtime_mods/diffuse-gi/config.ini` 手动迁移光照设置。
 
 ## 0.6.0 景深与 F1 控件
 
-使用配套的 Scene FX 6 宿主。旧版宿主缺少景深阶段，仅复制模组文件无法启用新效果。景深默认关闭。在“景深模式”里选择“自动”或“手动”即可开启。景深由相机和深度缓冲驱动，与 RTX 开关独立。关闭全局光照会一并关闭景深。
+使用支持场景后处理的 Relink 宿主。在“景深模式”里选择“自动”或“手动”即可开启。景深由相机和深度缓冲驱动，与 RTX 开关独立。关闭全局光照会一并关闭景深。
 
 打开 **F1 → 模组 → Runtime-Mod → 光线重构 → 设置**。拖动滑块快速调整，方向键或手柄左右键按步长微调。点击右侧数字或按确认可直接输入范围内的数值。悬停回转箭头可查看默认值，点击只复位当前参数。设置实时预览，使用“保存”或 Ctrl+S 保留更改。
 
@@ -21,22 +40,13 @@ MHGUXX-Relink 光照试玩版 0.6.0
 ## 0.5.0 的变化
 
 - **间接光** 加入外圈采样，让稍远处受光的地面和墙面也能照到背光面。提高反弹强度和颜色贡献，同时限制深色材质与缝隙的补光。保留上一版的自然色调、明暗对比和法线平滑。
-- **贝尔纳村集会所** 在摊位和广场深处，部分视角不会绘制半透明物体。新版宿主在场景切换到无深度的后处理时补做尚未执行的光照合成，每帧最多执行一次。此修复需要更新试玩版 EXE。
+- **贝尔纳村集会所** 在摊位和广场深处，部分视角不会绘制半透明物体。宿主在场景切换到无深度的后处理时补做尚未执行的光照合成，每帧最多执行一次。
 - **远景空气透视** 从中景起随距离逐渐增强，到远山和天际趋于稳定，越过局部光照范围后仍然生效。默认 0.10，设为 0 关闭。
 - **GI 左右对比** 在 F1 → 光线重构 中将“光照显示”设为“合成”，再勾选“GI 左右对比”。左侧关闭漫反射间接光，右侧开启。主光、AO、反射、雾效和光追设置保持一致。可观察集会所木柱下半部、摊位底座和背甲内侧。取消勾选即可恢复全屏。
 
 要对比硬件光追，请先关闭“GI 左右对比”，在“合成”模式下开启 RTX 与“RTX 左右对比”。左侧为常规光照，右侧增加硬件光追。两个对比开关同时开启时优先显示 GI 对比。“左原图 · 右合成”用于对比整套光照。分屏后游戏仍会执行泛光与抗锯齿，分界线附近可能互相影响。
 
 “明暗对比”调节亮面和暗面的分离程度。“法线平滑”控制曲面拟合范围，设为 0 时使用近邻样本。均衡和精细档在半分辨率下沿八个方向、五种距离拟合可见表面的斜率，在深度断层处收窄范围。定向光、高光、漫反射、遮蔽、反射和硬件光追共用法线。选择“光照显示 → 表面法线”可检查过渡。模型轮廓和原分辨率贴图保持不变。
-
-## 开始游戏
-
-1. 将试玩包解压到现有 Relink 目录，保持 `Play-DiffuseGI.cmd` 与原版 `mhguxx-relink.exe` 并列。保留原版的游戏数据、游戏库、字体和依赖 DLL。请勿用原版更新器替换试玩宿主。
-2. 运行 `Play-DiffuseGI.cmd`，脚本会从上级目录补齐缺少的运行文件，并设置独立试玩目录、离线模式和 MSAA 关闭。已装 0.1 至 0.5.1 版的用户请在游戏关闭后更新宿主和整个 diffuse-gi 模组。
-3. 在 F1 的模组页找到 **光线重构**。选择“光照显示 → 左原图 · 右合成”可在同一时刻对比画面，选“合成”回到正常显示。
-4. **恢复默认光照** 会立即恢复本模组全部参数和开关，包含关闭 RTX 和景深。选“保存”可保留到下次启动。旧版配置优先于内置默认值，更新后可用此按钮重置。F1 的整页重置会影响同页其他项目，请注意区分。
-
-试玩版使用 `DiffuseGI-Preview/save/save_0`，进度与正式存档分开。压缩包不含存档、个人设置、游戏数据、游戏库或其他玩家模组。如需沿用存档，可在游戏关闭时将自己的 save_0 复制到空的试玩存档目录。使用原入口即可回到正式环境。删除试玩目录前请先保留需要的进度。
 
 ## 默认效果
 
@@ -67,7 +77,7 @@ MHGUXX-Relink 光照试玩版 0.6.0
 
 本版没有完整的关卡几何或逐材质粗糙度贴图。屏幕外、被遮挡和未写入深度的表面无法参与追踪。细小物件、透明裙摆、植被和镜头运动时可能有颗粒、漏光、倒影中断或遮蔽变化。主光是模组设置的附加方向光，可能与关卡光源方向不同。浅色平地上的额外阴影已减弱，部分场景仍可能出现双影。材质响应依据场景颜色、亮度和拟合法线估计。局部极亮的天空仍可能过曝。光照在游戏 HUD 和后处理之前合成，保留颜色目标的 Alpha。多重采样目标、无有效主相机和不匹配的场景会跳过。HDR、FSR、移动端和全部地图尚未全面验证。
 
-在 `DiffuseGI-Preview/log.txt` 查看 `scene filter applied` 确认滤镜执行，行末的 `normals 1` 表示已启用共用法线缓冲。开启光追后出现 `scene ray query active (depth mesh BLAS + TLAS)` 表示启用硬件路径。出现 `ray query unavailable` 表示已回退。运行前设 `MHGU_VK_NO_RAY_QUERY=1` 可禁用设备的可选查询功能。
+在游戏目录的 `log.txt` 查看 `scene filter applied` 确认滤镜执行，行末的 `normals 1` 表示已启用共用法线缓冲。开启光追后出现 `scene ray query active (depth mesh BLAS + TLAS)` 表示启用硬件路径。出现 `ray query unavailable` 表示已回退。运行前设 `MHGU_VK_NO_RAY_QUERY=1` 可禁用设备的可选查询功能。
 
 ## 0.6.0 本机实测
 
@@ -92,14 +102,14 @@ RTX 5070 Ti Laptop，Vulkan，2560×1600 内部渲染，SDR，FXAA 开，MSAA �
 
 ## 许可
 
-光线重构的 Lua、GLSL、启动、打包与回归脚本采用 GNU GPL v3.0（GPL-3.0-only）。Copyright (C) 2026–2027 Daze。 [Mod 许可证](LICENSE)
+光线重构的 Lua、GLSL、打包与回归脚本采用 GNU GPL v3.0（GPL-3.0-only）。Copyright (C) 2026–2027 Daze。 [Mod 许可证](LICENSE)
 
 Relink 宿主及其补丁沿用上游木兰宽松许可证第 2 版（MulanPSL-2.0）。 [Relink 许可证](LICENSE-RELINK) · [第三方声明](THIRD_PARTY_NOTICES)
 
 ## 本地开发
 
-- 源码包的 `host.patch` 基于 MHRelink/MHGUXX-Relink 提交 `5cbe6218446a758b0c383a8d90f38dbd4646f66c`。使用 Git LF 检出并执行 `git apply host.patch`。保留上游许可和第三方声明。构建游戏库标识须与现有游戏库一致。
-- 按上游配置 MSYS2 UCRT64、Clang、Rust 和依赖。构建命令为 `make -j16 SDL3=system VERSION=1.1-preview.scene-fx.6 build/mhguxx-relink.exe`。测试命令为 `make SDL3=system test-native-abi test-mod-shaders test-runtime-mod test-settings-panel`。
+- 源码包的 `host.patch` 增加可选场景后处理，基于 MHRelink/MHGUXX-Relink 提交 `66b471243f5aa8e4952989712caa118865f586ed`。使用 Git LF 检出并执行 `git apply host.patch`。构建游戏库标识须与现有游戏库一致。
+- 按上游配置 MSYS2 UCRT64、Clang、Rust 和依赖。构建宿主可运行 `make -j16 SDL3=system VERSION=1.1-preview.scene-fx.7 build/mhguxx-relink.exe`。验证命令为 `make SDL3=system test-native-abi test-mod-shaders test-runtime-mod test-settings-panel`。运行 `python package.py --dist <目录>` 生成纯模组包。附上 `--repo <已构建的宿主仓库> --qa <回归脚本>` 可同时打包宿主升级与完整源码。
 - `runtime_mods/diffuse-gi/main.lua` 管理默认值，着色器在 `shaders` 下。修改文件后重启，保存后的设置在模组目录的 `config.ini`。
 - 默认配置可用于关闭景深的对照。用 `--config scene_26=自动` 测试自动对焦，或用 `--config scene_26=手动 --config scene_27=2100` 测试手动对焦。开启景深后可用 `--invalid-post` 验证故障回退。`--f1` 按 Windows 默认菜单顺序截图，`--talk` 用于村口预设站位。请分开测试。
 - 源码包中的 `qa/relink_diffuse_gi.py` 用于离线回归。须按本机目录指定 --game、--host、--source 与 --fixture，并准备 qa/runs。--snapshot 会复制测试存档和已启用模组。--config scene_7=true 可测试光追，搭配 --no-ray-query 可验证回退。使用 `--visit bherna` 或 `--visit hub` 可切换到贝尔纳村或离线集会所。`--walk-hub` 自动前往集会所并检查移动时的光照连续性，建议配合 `--snapshot --size 2560x1600 --profile`，从结云村、贝尔纳村或集会所开始。`--trace` 或环境变量 `MHGU_SCENE_FILTER_TRACE=1` 会逐帧记录合成，仅建议排查问题时启用。测试输出包含本机数据，请留在本地。

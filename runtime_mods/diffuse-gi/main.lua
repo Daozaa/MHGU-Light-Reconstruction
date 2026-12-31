@@ -1,17 +1,25 @@
+-- Relink added this Lua function alongside the Vulkan scene filter in PR #106.
+if type(rm.reset_settings) ~= 'function' then
+    local message = '此 Relink 版本缺少场景滤镜。请更新 Relink 或安装光线重构发布页的宿主升级包。'
+    rm.log('warn', message)
+    rm.notify('光线重构', message)
+    return
+end
+
 -- The order in F1 is independent of the parameter slots in scene.half.glsl.
 local function slider(slot, label, value, lo, hi, step, help)
     rm.setting_float { id='scene_'..slot, label=label, default=value,
         min=lo, max=hi, step=step, help=help or '' }
 end
 rm.setting_bool { id='scene_enabled', label='全局光照', default=true,
-    help='光照与景深总开关。需要配套的 Relink 试玩版，使用 Vulkan，关闭 MSAA。' }
+    help='使用 Vulkan 并关闭 MSAA。此开关控制全局光照和景深。' }
 rm.setting_action { id='restore', label='恢复默认光照', help='仅重置本模组。选保存后下次启动仍生效。',
     fn=function()
         rm.reset_settings()
         rm.notify('光线重构', '已恢复默认光照，保存后下次启动仍生效。')
     end }
 rm.setting_choice { id='scene_26', label='景深模式', default='关闭',
-    choices={'关闭','自动','手动'}, help='自动跟随游戏镜头的目标距离。手动锁定焦点。只处理场景，不模糊菜单、文字和 HUD。' }
+    choices={'关闭','自动','手动'}, help='需要支持场景后处理的 Relink（如 Scene FX 7）。自动跟随镜头目标距离，手动锁定焦点。HUD 保持清晰。' }
 slider(27,'手动对焦距离',600,50,10000,10,'仅在手动模式生效。单位为游戏世界距离，调小对焦近处，调大对焦远处。')
 slider(28,'景深虚化强度',0.90,0,2,0.05,'调节焦外模糊程度。设为 0 跳过景深，保留光照效果。')
 slider(29,'景深清晰范围',0.30,0.05,0.80,0.025,'增大可让前后更多物体保持清晰。战斗时可适当调高，拍照时可调低。')
@@ -48,4 +56,4 @@ slider(9,'SSR 表面粗糙度',0.40,0,1,0.05,'提高粗糙度可以弱化倒影�
 slider(11,'定向接触阴影',0.35,0,0.7,0.025,'屏幕空间近距离阴影，与主光方向一致。')
 slider(10,'高光柔晕',0.05,0,0.6,0.025,'在明亮区域周围加入柔和的光晕。')
 slider(12,'远景空气透视',0.10,0,0.35,0.025,'随距离逐渐增强，覆盖中景、远山和天际。设为 0 关闭。')
-rm.log('info', 'Light Reconstruction 0.6.0 controls ready. Scene FX 6 / Vulkan / MSAA off.')
+rm.log('info', 'Light Reconstruction 0.6.1 controls ready. Vulkan / MSAA off.')
