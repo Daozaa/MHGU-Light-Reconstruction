@@ -4,12 +4,17 @@ local function slider(slot, label, value, lo, hi, step, help)
         min=lo, max=hi, step=step, help=help or '' }
 end
 rm.setting_bool { id='scene_enabled', label='全局光照', default=true,
-    help='光照总开关。需要配套的 Relink 试玩版，使用 Vulkan，关闭 MSAA。' }
+    help='光照与景深总开关。需要配套的 Relink 试玩版，使用 Vulkan，关闭 MSAA。' }
 rm.setting_action { id='restore', label='恢复默认光照', help='仅重置本模组。选保存后下次启动仍生效。',
     fn=function()
         rm.reset_settings()
         rm.notify('光线重构', '已恢复默认光照，保存后下次启动仍生效。')
     end }
+rm.setting_choice { id='scene_26', label='景深模式', default='关闭',
+    choices={'关闭','自动','手动'}, help='自动跟随游戏镜头的目标距离。手动锁定焦点。只处理场景，不模糊菜单、文字和 HUD。' }
+slider(27,'手动对焦距离',600,50,10000,10,'仅在手动模式生效。单位为游戏世界距离，调小对焦近处，调大对焦远处。')
+slider(28,'景深虚化强度',0.90,0,2,0.05,'调节焦外模糊程度。设为 0 跳过景深，保留光照效果。')
+slider(29,'景深清晰范围',0.30,0.05,0.80,0.025,'增大可让前后更多物体保持清晰。战斗时可适当调高，拍照时可调低。')
 rm.setting_choice { id='scene_16', label='光照风格', default='自然',
     choices={'暖阳','晴空','暮色','自然'}, help='自然保留游戏本色，暖阳增加冷暖变化，晴空提高主光，暮色使用低角度橙色主光。' }
 slider(21,'主光旋转角度',150,-180,180,5,'改变主光与阴影的方向，单位为度。游戏原有的烘焙光照仍会保留。')
@@ -43,4 +48,4 @@ slider(9,'SSR 表面粗糙度',0.40,0,1,0.05,'提高粗糙度可以弱化倒影�
 slider(11,'定向接触阴影',0.35,0,0.7,0.025,'屏幕空间近距离阴影，与主光方向一致。')
 slider(10,'高光柔晕',0.05,0,0.6,0.025,'在明亮区域周围加入柔和的光晕。')
 slider(12,'远景空气透视',0.10,0,0.35,0.025,'随距离逐渐增强，覆盖中景、远山和天际。设为 0 关闭。')
-rm.log('info', 'Diffuse GI 0.5.1 controls ready. Scene FX 5 / Vulkan / MSAA off.')
+rm.log('info', 'Light Reconstruction 0.6.0 controls ready. Scene FX 6 / Vulkan / MSAA off.')

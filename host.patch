@@ -1,8 +1,8 @@
 diff --git a/docs/RUNTIME-MOD-SHADERS.md b/docs/RUNTIME-MOD-SHADERS.md
-index 4b87453..43c9c0b 100644
+index 4b87453..da41c25 100644
 --- a/docs/RUNTIME-MOD-SHADERS.md
 +++ b/docs/RUNTIME-MOD-SHADERS.md
-@@ -38,6 +38,90 @@ Do not repeat `#version` or add another `main`. The edited entry runs before Rel
+@@ -38,6 +38,100 @@ Do not repeat `#version` or add another `main`. The edited entry runs before Rel
  
  You can sample a cubemap that the selected shader already receives. Providing a new texture binding, allocating a render target, and scheduling a separate pass are outside this stage API. See the binding layout in `runtime/nvn/maxwell/shader.h`.
  
@@ -17,6 +17,7 @@ index 4b87453..43c9c0b 100644
 +| normal (optional) | Scene color | Full resolution | Separate half-size RGBA16F target |
 +| half | Scene color | Full resolution | Half width and height, rounded up, RGBA16F |
 +| mix | Half output | Full resolution | Full resolution RGB, premultiplied blending over original color |
++| post (optional) | Snapshot after mix | Full resolution | Full resolution RGB, premultiplied blending over lit color |
 +
 +An optional `shaders/scene.normal.glsl` beside the pair runs first. Like the half pass, it
 +receives coordinates in the half-size image. Both half and mix can read its output via
@@ -30,9 +31,18 @@ index 4b87453..43c9c0b 100644
 +Do not declare the sampler yourself. Return alpha 1 for replacement RGB, or 0 with zero RGB to leave
 +a pixel untouched. Both paths preserve the game's alpha.
 +
-+All samplers are nearest-filtered `sampler2D`. Coordinates are integer texels of the destination image.
++An optional `shaders/scene.post.glsl` runs on the lit scene before game post-processing and UI.
++It reuses the snapshot allocation with another image copy and reads it as `inputImage` at binding 0.
++It has no `sceneColor` binding. Use `sceneDepth` at binding 1 for the original scene depth.
++In post only, `scene.p` contains `scene_26` through `scene_29` (mode, distance, strength, range)
++and `scene.r.x` contains the main camera's eye-to-target distance in world units. Validate that
++distance for cameras using a unit direction. The post stage is skipped unless mode and strength
++are positive. Failure to set up this stage leaves mix intact.
++
++All samplers are nearest-filtered `sampler2D` except the post stage's linearly filtered `inputImage`.
++Coordinates are integer texels of the destination image.
 +Use `textureSize` and clamp texel reads, including the final row and column on odd dimensions.
-+The mix result gives `result.rgb + destination.rgb * (1 - result.a)`. Destination alpha is preserved.
++The mix and post results use `result.rgb + destination.rgb * (1 - result.a)`. Destination alpha is preserved.
 +Write all pixels. Do not use discard, additional descriptors or custom input/output blocks.
 +
 +The host supplies `scene.projection` (inverse horizontal and vertical focal lengths from the main projection,
@@ -87,17 +97,21 @@ index 4b87453..43c9c0b 100644
 +A transition to a colour-only post target also finishes a qualifying opaque scene without translucent
 +draws. This handles the Hub when no transparent geometry is visible. Set `MHGU_SCENE_FILTER_TRACE=1`
 +to log the applied frame number and whether the opaque-only path ran.
-+Shader compilation or allocation failure disables the filter for this run. Check `[shader-mod]` in the log.
++Failure to compile or allocate a required stage disables the filter for this run. Check `[shader-mod]` in the log.
 +Use the `gpuprof` control command for GPU measurements. Restart after changing shader files.
 +
  ## Loading and recovery
  
  - Shader files are read from successfully initialized Runtime Mods in resolved mod load order at launch. Restart to reload changes. If multiple mods target the same stage, the later mod wins. Within a single mod `replace` takes precedence over `after`.
 diff --git a/runtime/camera_jitter.h b/runtime/camera_jitter.h
-index efff4d7..1e7a481 100644
+index efff4d7..8f5fa9b 100644
 --- a/runtime/camera_jitter.h
 +++ b/runtime/camera_jitter.h
-@@ -16,6 +16,7 @@ typedef struct {
+@@ -13,9 +13,11 @@ typedef struct {
+     float gpu8, gpu9;          // the projection's m[8], m[9] as written (jitter in): found again in the GPU's data
+     float near, far, fovy;     // clip planes (world units), vertical field of view (radians)
+     uint32_t cam;              // the camera object (guest address)
++    float target_distance;     // distance from eye to the camera's look-at point in world units
  } CamRecord;
  
  void camjit_init(void);  // hooks (only with [Upscaler] FSR = On)
@@ -106,7 +120,7 @@ index efff4d7..1e7a481 100644
  void camjit_set(bool on, uint32_t render_w, uint32_t render_h, uint32_t phases);
  void camjit_capture_only(bool on);   // record camera captures without applying the jitter (XEG + framegen)
 diff --git a/runtime/hle/camera_jitter.c b/runtime/hle/camera_jitter.c
-index 00a0241..6d432e3 100644
+index 00a0241..adbd64c 100644
 --- a/runtime/hle/camera_jitter.c
 +++ b/runtime/hle/camera_jitter.c
 @@ -1,6 +1,6 @@
@@ -117,7 +131,27 @@ index 00a0241..6d432e3 100644
  //
  // The game's camera (an sCamera / uCamera object: +0x30 far, +0x34 near, +0x38 aspect, +0x3c vertical field of view
  // in degrees, +0x40 eye, +0x50 up, +0x60 target) gets its matrices from two small functions:
-@@ -234,6 +234,13 @@ void camjit_init(void) {
+@@ -43,6 +43,8 @@
+ #define CAM_FAR       0x30u
+ #define CAM_NEAR      0x34u
+ #define CAM_ASPECT    0x38u
++#define CAM_EYE       0x40u
++#define CAM_TARGET    0x60u
+ #define RING          64u
+ 
+ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -163,6 +165,10 @@ static void projection_at(Cpu *c, uint32_t fn) {
+     memcpy(r->proj, m, 64);
+     r->jitter[0] = jx, r->jitter[1] = jy;
+     r->far = LDF(cam + CAM_FAR), r->near = LDF(cam + CAM_NEAR);
++    float dx = LDF(cam + CAM_TARGET) - LDF(cam + CAM_EYE);
++    float dy = LDF(cam + CAM_TARGET + 4) - LDF(cam + CAM_EYE + 4);
++    float dz = LDF(cam + CAM_TARGET + 8) - LDF(cam + CAM_EYE + 8);
++    r->target_distance = sqrtf(dx*dx + dy*dy + dz*dz);
+     r->fovy = m[5] > 0 ? 2.0f * atanf(1.0f / m[5]) : 1.0f;
+     r->cam = cam;
+     uint64_t seq = g_seq;
+@@ -234,6 +240,13 @@ void camjit_init(void) {
  #else
      if (!g_config.fsr && !g_test) return;
  #endif
@@ -421,10 +455,10 @@ index 6a95f9f..6bba6c3 100644
  
      stat_draws++;
 diff --git a/runtime/nvn/vulkan/mod_shaders.c b/runtime/nvn/vulkan/mod_shaders.c
-index 1c0d52d..d9b8811 100644
+index 1c0d52d..e979738 100644
 --- a/runtime/nvn/vulkan/mod_shaders.c
 +++ b/runtime/nvn/vulkan/mod_shaders.c
-@@ -56,12 +56,37 @@ static char *read_source(const char *dir, const char *name) {
+@@ -56,12 +56,39 @@ static char *read_source(const char *dir, const char *name) {
      return source;
  }
  
@@ -448,7 +482,9 @@ index 1c0d52d..d9b8811 100644
 +    free((void *)filter.half);
 +    free((void *)filter.mix);
 +    free((void *)filter.normal);
-+    filter = (RmSceneFilter){owner, half, mix, read_source(dir, "scene.normal.glsl")};
++    free((void *)filter.post);
++    filter = (RmSceneFilter){owner, half, mix, read_source(dir, "scene.normal.glsl"),
++                            read_source(dir, "scene.post.glsl")};
 +    rt_log("[shader-mod] %s registered scene filter\n", id);
 +}
 +
@@ -463,7 +499,7 @@ index 1c0d52d..d9b8811 100644
      while ((item = readdir(folder))) {
          ShaderRule rule = {0};
 diff --git a/runtime/nvn/vulkan/mod_shaders.h b/runtime/nvn/vulkan/mod_shaders.h
-index 035c409..3c16700 100644
+index 035c409..ae361b0 100644
 --- a/runtime/nvn/vulkan/mod_shaders.h
 +++ b/runtime/nvn/vulkan/mod_shaders.h
 @@ -1,16 +1,22 @@
@@ -501,15 +537,15 @@ index 035c409..3c16700 100644
 +
 +// A matched pair is owned by one mod for the life of the renderer.
 +typedef struct {
-+    const char *owner, *half, *mix, *normal;
++    const char *owner, *half, *mix, *normal, *post;
 +} RmSceneFilter;
 +const RmSceneFilter *rm_scene_filter(void);
 diff --git a/runtime/nvn/vulkan/scene_filter.h b/runtime/nvn/vulkan/scene_filter.h
 new file mode 100644
-index 0000000..1f7637b
+index 0000000..bc6eac5
 --- /dev/null
 +++ b/runtime/nvn/vulkan/scene_filter.h
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,309 @@
 +// Optional Runtime Mod filter with a shared normal prepass, between the 3D scene and the game's post chain.
 +// Optional color snapshot for full-resolution lighting. Never sample the active output.
 +#pragma once
@@ -536,7 +572,8 @@ index 0000000..1f7637b
 +    bool failed;
 +    VkDescriptorSetLayout ds;
 +    VkPipelineLayout layout;
-+    VkPipeline normal, half, mix[4];
++    VkPipeline normal, half, mix[4], post[4];
++    bool post_failed[4], post_active;
 +    VkRenderPass half_rp, mix_rp[4];
 +    SceneTarget normals, irradiance, snapshot;
 +    bool read_color;
@@ -545,6 +582,9 @@ index 0000000..1f7637b
 +#include "scene_ray_query.h"
 +
 +static VkPipeline scene_filter_pipeline(VkRenderPass rp, const char *src, bool composite, bool rt) {
++    const RmSceneFilter *rule = rm_scene_filter();
++    bool post = src == rule->post;
++    bool read_color = composite && !post && sf.read_color;
 +    static const char version[] = "#version 450\n";
 +    static const char query[] =
 +        "#extension GL_EXT_ray_query : require\n"
@@ -563,10 +603,11 @@ index 0000000..1f7637b
 +    size_t n = sizeof version + sizeof query + sizeof original + sizeof normal + sizeof prefix + strlen(src) + sizeof suffix;
 +    char *glsl = malloc(n);
 +    if (!glsl) return VK_NULL_HANDLE;
-+    snprintf(glsl, n, "%s%s%s%s%s%s", rt ? "#version 460\n" : version, rt ? query : composite && sf.read_color ? original : "",
++    snprintf(glsl, n, "%s%s%s%s%s%s", rt ? "#version 460\n" : version, rt ? query : read_color ? original : "",
 +             sf.normal ? normal : "", prefix, src, suffix);
 +    size_t words;
-+    uint32_t *spv = vk_glsl_to_spirv(glsl, STAGE_FRAGMENT, composite ? "scene.mix" : src == rm_scene_filter()->normal ? "scene.normal" : "scene.half", &words);
++    const char *name = post ? "scene.post" : composite ? "scene.mix" : src == rule->normal ? "scene.normal" : "scene.half";
++    uint32_t *spv = vk_glsl_to_spirv(glsl, STAGE_FRAGMENT, name, &words);
 +    free(glsl);
 +    if (!spv) return VK_NULL_HANDLE;
 +    VkBindingInfo b[5];
@@ -575,7 +616,7 @@ index 0000000..1f7637b
 +    unsigned used = 0;
 +    for (int i = 0; i < count; ++i) {
 +        bool accel = rt && b[i].binding == 2 && b[i].type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-+        bool sampler = (b[i].binding <= (composite && sf.read_color ? 2u : 1u) ||
++        bool sampler = (b[i].binding <= (read_color ? 2u : 1u) ||
 +                        (sf.normal && b[i].binding == 3)) && b[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 +        if (b[i].set || (!accel && !sampler) ||
 +            (used & (1u << b[i].binding))) {
@@ -652,7 +693,7 @@ index 0000000..1f7637b
 +    bool rt = pipe == srq.half;
 +    VkPipelineLayout layout = rt ? srq.layout : sf.layout;
 +    VkDescriptorSet set = vk_alloc_set(rt ? srq.ds : sf.ds);
-+    VkDescriptorImageInfo images[] = {{vk_default_sampler(false), in, VK_IMAGE_LAYOUT_GENERAL},
++    VkDescriptorImageInfo images[] = {{vk_default_sampler(in == sf.snapshot.view), in, VK_IMAGE_LAYOUT_GENERAL},
 +                                      {vk_default_sampler(false), depth, VK_IMAGE_LAYOUT_GENERAL}};
 +    VkWriteDescriptorSet wr[4];
 +    unsigned count = 2;
@@ -669,7 +710,7 @@ index 0000000..1f7637b
 +    if (original) wr[count++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
 +        .dstSet = set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 +        .pImageInfo = &snapshot};
-+    VkDescriptorImageInfo normal = {images[0].sampler, sf.normals.view, VK_IMAGE_LAYOUT_GENERAL};
++    VkDescriptorImageInfo normal = {vk_default_sampler(false), sf.normals.view, VK_IMAGE_LAYOUT_GENERAL};
 +    if (sf.normal && pipe != sf.normal) wr[count++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
 +        .dstSet = set, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 +        .pImageInfo = &normal};
@@ -686,6 +727,16 @@ index 0000000..1f7637b
 +    vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof *args, args);
 +    vkCmdDraw(cb, 3, 1, 0, 0);
 +    vkCmdEndRenderPass(cb);
++}
++
++// The same allocation can hold the original colour for mix, then the lit colour for post.
++static void scene_filter_copy(VkImage image, uint32_t w, uint32_t h) {
++    VkCommandBuffer cb = vk_cmd();
++    VkImageCopy region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {w, h, 1}};
++    vk_full_barrier(cb);
++    vkCmdCopyImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, sf.snapshot.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
++    vk_full_barrier(cb);
 +}
 +
 +static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, VkImageView depth, uint32_t w, uint32_t h) {
@@ -731,6 +782,19 @@ index 0000000..1f7637b
 +    if (!scene_filter_target_size(&sf.irradiance, half_format, (w+1)/2, (h+1)/2, false)) goto failed;
 +    if (sf.normal && !scene_filter_target_size(&sf.normals, half_format, (w+1)/2, (h+1)/2, false)) goto failed;
 +    if (sf.read_color && !scene_filter_target_size(&sf.snapshot, fmt, w, h, true)) goto failed;
++    // The optional post stage reads a separate snapshot of the lit scene, never the HUD.
++    bool post = rule->post && image && settings[26] > 0 && settings[28] > 0 && !sf.post_failed[i];
++    if (post && !sf.post[i]) {
++        VkFormatProperties props;
++        vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &props);
++        if (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
++            sf.post[i] = scene_filter_pipeline(rp, rule->post, true, false);
++    }
++    if (post && (!sf.post[i] || !scene_filter_target_size(&sf.snapshot, fmt, w, h, true))) {
++        sf.post_failed[i] = true;
++        post = false;
++        LOG("[shader-mod] scene post unavailable, keeping lighting\n");
++    }
 +    // The ordinary pipeline stays usable after any optional RT initialization failure.
 +    bool requested = args.values[7] > 0.5f && strstr(rule->half, "RELINK_RAY_QUERY");
 +    bool rt = requested;
@@ -760,25 +824,30 @@ index 0000000..1f7637b
 +        vk_full_barrier(vk_cmd());
 +    }
 +    scene_filter_pass(sf.half_rp, rt ? srq.half : sf.half, color, depth, half->view, half->w, half->h, &args);
-+    if (sf.read_color) {
-+        VkCommandBuffer cb = vk_cmd();
-+        VkImageCopy region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {w, h, 1}};
-+        vk_full_barrier(cb);
-+        vkCmdCopyImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, sf.snapshot.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-+        vk_full_barrier(cb);
-+    }
++    if (sf.read_color) scene_filter_copy(image, w, h);
 +    if (sf.normal) args.values[8] = settings[24];
 +    scene_filter_pass(rp, sf.mix[i], half->view, depth, color, w, h, &args);
++    if (post) {
++        SceneConstants final = args;
++        memcpy(final.values, settings + 26, 4 * sizeof(float));
++        final.values[8] = cam.target_distance;
++        scene_filter_copy(image, w, h);
++        scene_filter_pass(rp, sf.post[i], sf.snapshot.view, depth, color, w, h, &final);
++    }
++    if (sf.post_active != post) {
++        sf.post_active = post;
++        LOG("[shader-mod] scene post %s mode %g distance %g strength %g range %g target %g\n",
++            post ? "active" : "off", settings[26], settings[27], settings[28], settings[29], cam.target_distance);
++    }
 +    if (last == UINT64_MAX)
 +        LOG("[shader-mod] %s scene filter applied %ux%u -> %ux%u -> RGB, camera %g..%g, FOV %g, format %d, snapshot %d, normals %d\n",
 +            rule->owner, w, h, half->w, half->h, cam.near, cam.far, cam.fovy, fmt, sf.read_color, sf.normal != VK_NULL_HANDLE);
 +    static int log_camera = -1;
 +    if (log_camera < 0) log_camera = !!getenv("MHGU_SCENE_CAMERA_LOG");
 +    if (log_camera && (last == UINT64_MAX || frame % 120 == 0))
-+        LOG("[shader-mod] up %.2f %.2f %.2f sun %.2f %.2f %.2f right %.2f %.2f %.2f\n",
++        LOG("[shader-mod] up %.2f %.2f %.2f sun %.2f %.2f %.2f right %.2f %.2f %.2f target %.2f\n",
 +            args.up[0], args.up[1], args.up[2], args.sun[0], args.sun[1], args.sun[2],
-+            cam.view[0],cam.view[4],cam.view[8]);
++            cam.view[0],cam.view[4],cam.view[8],cam.target_distance);
 +    last = frame;
 +    return true;
 +failed:
@@ -1065,7 +1134,7 @@ index d76c687..af80a0f 100644
      bool fences;               // no timeline semaphores (always with api11): exec.c numbers submissions with fences
      bool no_poll;              // (with fences) never ask the driver whether work is done: a thread waits (exec.c)
 diff --git a/runtime/runtime_mod.c b/runtime/runtime_mod.c
-index bf1ec51..007568a 100644
+index bf1ec51..e714ead 100644
 --- a/runtime/runtime_mod.c
 +++ b/runtime/runtime_mod.c
 @@ -806,16 +806,25 @@ static int settings_save(void) {
@@ -1096,7 +1165,15 @@ index bf1ec51..007568a 100644
      return 0;
  }
  
-@@ -9302,6 +9311,58 @@ void runtime_mods_init(const char *port_version) {
+@@ -1387,6 +1396,7 @@ static void emit_setting_row(RmMod *m, RmSetting *s, int language, RmUiEmit emit
+         row.fmin = s->spec.fmin;
+         row.fmax = s->spec.fmax;
+         row.fstep = s->spec.fstep;
++        row.fdefault = s->fdef;
+         snprintf(row.value, sizeof row.value, "%.2f", s->fval);
+     } else if (s->spec.kind == RM_SET_TEXT) {
+         row.kind = RM_UI_TEXT;
+@@ -9302,6 +9312,58 @@ void runtime_mods_init(const char *port_version) {
      log_startup_diagnostics();
  }
  
@@ -1155,7 +1232,7 @@ index bf1ec51..007568a 100644
  void runtime_mods_visit_loaded(void (*visit)(const char *, const char *)) {
      for (int i = 0; i < H->nmods; ++i) {
          const RmMod *m = H->mods[i];
-@@ -9310,6 +9371,7 @@ void runtime_mods_visit_loaded(void (*visit)(const char *, const char *)) {
+@@ -9310,6 +9372,7 @@ void runtime_mods_visit_loaded(void (*visit)(const char *, const char *)) {
  }
  
  void runtime_mods_shutdown(void) {
@@ -1163,7 +1240,7 @@ index bf1ec51..007568a 100644
      if (!H->dir[0]) return;
      if (H->trace_hooks) report_hooks(NULL, NULL);
      if (g_stage != RM_STAGE_SHUTDOWN) set_stage(RM_STAGE_SHUTDOWN);
-@@ -9517,6 +9579,7 @@ void runtime_mods_frame(float dt) {
+@@ -9517,6 +9580,7 @@ void runtime_mods_frame(float dt) {
          }
      if (have_frame) runtime_mods_events_emit("host.frame", (double)dt);
      if (H->q_count > 0) runtime_mods_events_drain();
@@ -1203,8 +1280,21 @@ index 6fc546f..c7cd26f 100644
          {"setting_bool", l_setting_bool},
          {"setting_int", l_setting_int},
          {"setting_choice", l_setting_choice},
+diff --git a/runtime/runtime_mod_ui.h b/runtime/runtime_mod_ui.h
+index 18d20ea..a47ff4a 100644
+--- a/runtime/runtime_mod_ui.h
++++ b/runtime/runtime_mod_ui.h
+@@ -38,7 +38,7 @@ typedef struct RmUiRow {
+     int enabled, cold, menu, header, action;
+     int nchoices, selected;
+     char choices[8][96];
+-    double fmin, fmax, fstep;  // RM_UI_FLOAT bounds/step
++    double fmin, fmax, fstep, fdefault;  // RM_UI_FLOAT bounds, step and registered default
+ } RmUiRow;
+ 
+ typedef void (*RmUiEmit)(void *ctx, const RmUiRow *row);
 diff --git a/runtime/runtime_render_hooks.h b/runtime/runtime_render_hooks.h
-index 37a3da1..abe5c2f 100644
+index 37a3da1..afb6be1 100644
 --- a/runtime/runtime_render_hooks.h
 +++ b/runtime/runtime_render_hooks.h
 @@ -12,6 +12,11 @@ typedef void (*RmRenderNvnArgsFn)(void *cpu, const char *sig, void *out);
@@ -1213,12 +1303,185 @@ index 37a3da1..abe5c2f 100644
  
 +// Game thread selects the owner after load. Renderer reads a value snapshot.
 +void rm_render_watch_scene(const char *id);
-+#define RM_SCENE_PARAMS 26
++#define RM_SCENE_PARAMS 30
 +int rm_render_scene_options(float out[RM_SCENE_PARAMS]);
 +
  // HLE route access bound from runtime/main.c (dispatch.c is not linked in headless runtime-mod tests, so no direct
  // references to hle_* live in runtime_mod.c). Wrappers use an opaque CPU pointer; HostFn's Cpu* ABI is identical.
  typedef void (*RmRenderFn)(void *cpu);
+diff --git a/runtime/settings_panel.cpp b/runtime/settings_panel.cpp
+index d3809e3..696e2d6 100644
+--- a/runtime/settings_panel.cpp
++++ b/runtime/settings_panel.cpp
+@@ -97,6 +97,9 @@ struct Row {
+     bool header = false, current = false;  // a section title (not selectable); a chosen option or combo button
+     bool menu = false;                     // Confirm opens a dropdown of its choices
+     int pair = 0;  // one of two buttons side by side on one line (button_pair): 1 the left one, 2 the right one
++    struct {
++        double low = 0, high = 0, step = 0, value = 0, initial = 0;
++    } slider;  // bounded Runtime Mod float, step == 0 for an ordinary row
+     std::function<void(int)> adjust, move;  // move: relative displacement in a contiguous mod list
+     std::function<void()> activate;
+ };
+@@ -3263,6 +3266,13 @@ void dual_screen_rows(std::vector<Row> &r) {
+ #endif
+ }
+ #endif
++// Match config precision, including fractional steps like 0.025.
++std::string mod_number(double value) {
++    char buf[64];
++    snprintf(buf, sizeof buf, "%.6g", value);
++    return buf;
++}
++
+ // Rows contributed by Runtime Mods: appended at the end of the page they name, only while mods are loaded,
+ // so with no runtime mods the page contents and the navigation tests stay exactly as before.
+ void append_runtime_mod_rows(std::vector<Row> &rows, int page) {
+@@ -3285,9 +3295,39 @@ void append_runtime_mod_rows(std::vector<Row> &rows, int page) {
+         if (u->kind == RM_UI_FLOAT) {
+             add_number(r, id, u->title,
+                        [id]() { return rm_ui_get_float(id.c_str()); },
+-                       [id](double v) { rm_ui_set_float(id.c_str(), v); },
++                       [id](double v) { rm_ui_set_float(id.c_str(), v); s.saved_notice = false; },
+                        u->fmin, u->fmax, u->fstep > 0 ? u->fstep : 0.1, false, nullptr);
+-            r.back().help = u->help;
++            auto &number = r.back();
++            number.enabled = row.enabled;
++            number.cold = row.cold;
++            number.help = u->help;
++            // Missing bounds use the host's +/- one million sentinels. Dragging
++            // across that range would make one pixel jump thousands of steps.
++            double span = u->fmax - u->fmin;
++            double value = rm_ui_get_float(id.c_str());
++            if (u->fmin != -1000000.0 && u->fmax != 1000000.0 && span > 0 && std::isfinite(span) &&
++                u->fstep > 0 && std::isfinite(u->fstep) && std::isfinite(span / u->fstep) && std::isfinite(value)) {
++                number.slider = {u->fmin, u->fmax, u->fstep, value, u->fdefault};
++                number.value = mod_number(value);
++                number.activate = [id, title = number.title, a = number.slider, text = number.value]() {
++                    std::string range = "[" + mod_number(a.low) + " ... " + mod_number(a.high) + "]";
++                    keyboard(title + "  " + range, text, 48, [id, a, range, text](
++                                 const std::string &input, std::string &error) {
++                        if (input == text)
++                            return true;  // accepting a rounded display value must not edit it
++                        char *end;
++                        double v = std::strtod(input.c_str(), &end);
++                        if (end == input.c_str() || *end || !std::isfinite(v) || v < a.low || v > a.high) {
++                            error = range;
++                            return false;
++                        }
++                        rm_ui_set_float(id.c_str(), v);
++                        s.saved_notice = false;
++                        return true;
++                    });
++                    s.keyboard.select_all = true;
++                };
++            }
+             return;
+         }
+         if (u->kind == RM_UI_TEXT) {
+@@ -4681,6 +4721,71 @@ struct ModDrop {
+ };
+ // list: a dropdown's choices; else the view's rows (while a dropdown is open they keep its row marked, the focus being
+ // in the dropdown)
++// Reuse the row's button as the only input/focus target. A label press still
++// just focuses the row. Once grabbed, the track accepts drags beyond either end.
++void mod_slider(const Row &r, ImRect rect, float font, bool passive, bool &clicked) {
++    auto &io = ImGui::GetIO();
++    const auto &a = r.slider;
++    float left = rect.Min.x + rect.GetWidth() * .46f, right = rect.Max.x - font * 8.f;
++    float y = rect.GetCenter().y, grab = font * .45f;
++    ImRect hit(ImVec2(left - grab, rect.Min.y), ImVec2(right + grab, rect.Max.y));
++    bool held = !passive && r.enabled && ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
++                ImGui::GetCurrentContext()->ActiveIdSource == ImGuiInputSource_Mouse &&
++                hit.Contains(io.MouseClickedPos[ImGuiMouseButton_Left]);
++    bool hot = !passive && r.enabled && ImGui::IsItemHovered() && hit.Contains(io.MousePos);
++    double span = a.high - a.low, value = a.value;
++    if (held && ImGui::IsMousePosValid()) {
++        double f = std::clamp((io.MousePos.x - left) / (right - left), 0.f, 1.f);
++        double target = a.low + f * span;
++        double snapped = a.low + std::round(f * span / a.step) * a.step;
++        // The last interval can be shorter than a step. Keep both endpoints reachable.
++        if (f == 1 || a.high - target < std::abs(snapped - target))
++            snapped = a.high;
++        value = std::clamp(snapped, a.low, a.high);
++        if (std::abs(value - a.value) > std::min(a.step, span) * 1e-9) {
++            rm_ui_set_float(r.id.c_str(), value);
++            s.saved_notice = false;
++        }
++        if (s.focus != r.id)
++            focus(r.id);
++    }
++    // The value opens precise entry, including via keyboard/pad Confirm.
++    // Reset on a complete click only, never on a slider drag ending over it.
++    ImRect reset(ImVec2(rect.Max.x - font * 1.9f, rect.Min.y), rect.Max);
++    ImRect edit(ImVec2(hit.Max.x, rect.Min.y), ImVec2(reset.Min.x, rect.Max.y));
++    if (!passive && r.enabled && clicked && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
++        ImVec2 from = io.MouseClickedPos[ImGuiMouseButton_Left];
++        if (reset.Contains(from) && reset.Contains(io.MousePos)) {
++            rm_ui_set_float(r.id.c_str(), a.initial);
++            s.saved_notice = false;
++        }
++        focus(r.id);
++        clicked = edit.Contains(from) && edit.Contains(io.MousePos);
++    }
++    if (!ImGui::IsItemVisible())
++        return;
++    const Theme &t = theme();
++    auto *draw = ImGui::GetWindowDrawList();
++    float x = left + (right - left) * (float)std::clamp((value - a.low) / span, 0., 1.);
++    ImU32 color = !r.enabled ? t.text_off : hot || held ? t.accent_bright : t.accent;
++    draw->AddLine(ImVec2(left, y), ImVec2(right, y), t.text_off, font * .14f);
++    draw->AddLine(ImVec2(left, y), ImVec2(x, y), color, font * .18f);
++    draw->AddCircleFilled(ImVec2(x, y), font * (hot || held ? .37f : .29f), color);
++    bool over = !passive && r.enabled && ImGui::IsItemHovered();
++    if (over && edit.Contains(io.MousePos))
++        draw->AddRectFilled(edit.Min, edit.Max, t.row_hover, t.rounding);
++    bool over_reset = over && reset.Contains(io.MousePos);
++    if (over_reset)
++        ImGui::SetTooltip("%s", (std::string(tr("Reset")) + "  " + mod_number(a.initial)).c_str());
++    ImVec2 c = reset.GetCenter();
++    float radius = font * .36f;
++    ImU32 ink = over_reset ? t.accent_bright : a.initial == a.value ? t.text_off : t.text;
++    draw->PathArcTo(c, radius, -IM_PI * .84f, IM_PI * .85f, 18);
++    draw->PathStroke(ink, std::max(1.f, font * .11f));
++    draw->AddTriangleFilled(ImVec2(c.x - radius * 1.3f, y - radius * 1.2f), ImVec2(c.x, y - radius * .2f),
++                            ImVec2(c.x - radius * 1.3f, y - radius * .2f), ink);
++}
++
+ void draw_rows(std::vector<Row> &rows, bool list = false, float width_override = 0.f) {
+     auto *w = ImGui::GetCurrentWindow();
+     float font = ImGui::GetFontSize(), width = width_override > 0.f ? width_override : ImGui::GetContentRegionAvail().x;
+@@ -4731,7 +4836,11 @@ void draw_rows(std::vector<Row> &rows, bool list = false, float width_override =
+         std::string value_text = r.value.empty() ? std::string() : r.value + (r.cold ? " *" : "");
+         float arrow = r.menu && r.enabled ? font * 1.1f : 0.f;
+         float value_room, label_room;
+-        if (stepper) {
++        bool slider = r.slider.step > 0 && !touch && rw >= font * 22.f;
++        if (slider) {
++            value_room = font * 5.f;
++            label_room = rw * .46f - font * 1.25f;
++        } else if (stepper) {
+             value_room = std::min(ImGui::CalcTextSize(value_text.c_str()).x, font * 4.4f);
+             label_room = body_w - value_room - font * 1.5f;
+         } else if (touch) {  // (the value gets the room it needs, up to 55%, and the label wraps in what is left)
+@@ -4801,6 +4910,8 @@ void draw_rows(std::vector<Row> &rows, bool list = false, float width_override =
+         w->DrawList->PushClipRect(rect.Min, rect.Max, true);
+         ImU32 ink = !r.enabled ? t.text_off : selected && t.bar ? t.accent_bright : t.text;
+         ImU32 value_ink = r.warn ? IM_COL32(255, 110, 96, 255) : ink;
++        if (slider)
++            mod_slider(r, rect, font, passive, clicked);
+         if (pad && grid) {  // Focus moves independently of which buttons are checked.
+             w->DrawList->AddRect(rect.Min, rect.Max, r.current ? t.accent_bright : t.divider, t.rounding, 0,
+                                  r.current ? 2.f : 1.f);
+@@ -4846,6 +4957,8 @@ void draw_rows(std::vector<Row> &rows, bool list = false, float width_override =
+             }
+             auto sz = ImGui::CalcTextSize(value.c_str());
+             float vx = stepper ? p.x + body_w - font * .5f - sz.x : p.x + rw - font * .5f - arrow - sz.x;
++            if (slider)
++                vx -= font * 1.9f;
+             w->DrawList->AddText(ImVec2(vx, p.y + (h - font) * .5f), value_ink,
+                                  value.c_str());
+         }
 diff --git a/tests/mod-shaders/first/shaders/scene.half.glsl b/tests/mod-shaders/first/shaders/scene.half.glsl
 new file mode 100644
 index 0000000..68d0e27
@@ -1240,6 +1503,13 @@ index 0000000..63e6d80
 +++ b/tests/mod-shaders/first/shaders/scene.normal.glsl
 @@ -0,0 +1 @@
 +vec4 relink_filter(ivec2 p) { return vec4(0, 0, -1, texelFetch(sceneDepth, 2*p, 0).r); }
+diff --git a/tests/mod-shaders/first/shaders/scene.post.glsl b/tests/mod-shaders/first/shaders/scene.post.glsl
+new file mode 100644
+index 0000000..7626d32
+--- /dev/null
++++ b/tests/mod-shaders/first/shaders/scene.post.glsl
+@@ -0,0 +1 @@
++vec4 relink_filter(ivec2 p) { return vec4(texelFetch(inputImage, p, 0).rgb * scene.p.z, 1.0); }
 diff --git a/tests/mod-shaders/second/shaders/scene.mix.glsl b/tests/mod-shaders/second/shaders/scene.mix.glsl
 new file mode 100644
 index 0000000..93f5414
@@ -1248,10 +1518,10 @@ index 0000000..93f5414
 @@ -0,0 +1 @@
 +vec4 relink_filter(ivec2 p) { return vec4(1.0); }
 diff --git a/tests/test_mod_shaders.c b/tests/test_mod_shaders.c
-index 594a7d4..b8e97ab 100644
+index 594a7d4..a17165d 100644
 --- a/tests/test_mod_shaders.c
 +++ b/tests/test_mod_shaders.c
-@@ -1,42 +1,49 @@
+@@ -1,42 +1,50 @@
 -#include <assert.h>
 -#include <stdio.h>
 -#include <stdlib.h>
@@ -1314,6 +1584,7 @@ index 594a7d4..b8e97ab 100644
 +    assert(rm_scene_filter() && !strcmp(rm_scene_filter()->owner, "first"));
 +    assert(strstr(rm_scene_filter()->half, "inputImage"));
 +    assert(rm_scene_filter()->normal && strstr(rm_scene_filter()->normal, "sceneDepth"));
++    assert(rm_scene_filter()->post && strstr(rm_scene_filter()->post, "scene.p"));
 +    assert(rm_shader_enabled());
 +    const RmShader *edit = rm_shader_find(STAGE_FRAGMENT, id);
 +    assert(edit && edit->after && !strcmp(edit->owner, "first"));
@@ -1332,7 +1603,7 @@ index 594a7d4..b8e97ab 100644
 +    rm_shader_load("second", path);
 +    // A mix shader without a half shader cannot take over a pair.
 +    assert(!strcmp(rm_scene_filter()->owner, "first") && strstr(rm_scene_filter()->mix, "vec4(0.0)"));
-+    assert(rm_scene_filter()->normal);
++    assert(rm_scene_filter()->normal && rm_scene_filter()->post);
 +    edit = rm_shader_find(STAGE_FRAGMENT, id);
 +    assert(edit && !edit->after && !strcmp(edit->owner, "second"));
 +    assert(rm_shader_find(STAGE_VERTEX, id) == vertex);
@@ -1343,10 +1614,10 @@ index 594a7d4..b8e97ab 100644
 +    puts("shader modes, stage selectors and precedence passed");
  }
 diff --git a/tests/test_runtime_mod.c b/tests/test_runtime_mod.c
-index d5372d8..108c6e6 100644
+index d5372d8..2851227 100644
 --- a/tests/test_runtime_mod.c
 +++ b/tests/test_runtime_mod.c
-@@ -1819,6 +1819,62 @@ static void test_trust_full_lua(void) {
+@@ -1819,6 +1819,74 @@ static void test_trust_full_lua(void) {
      stop();
  }
  
@@ -1364,6 +1635,10 @@ index d5372d8..108c6e6 100644
 +        "rm.setting_float{id='scene_23',default=1,min=0,max=2,step=0.25}\n"
 +        "rm.setting_float{id='scene_24',default=0.75,min=0,max=2,step=0.25}\n"
 +        "rm.setting_bool{id='scene_25',default=false}\n"
++        "rm.setting_choice{id='scene_26',choices={'off','auto','manual'},default='auto'}\n"
++        "rm.setting_float{id='scene_27',default=600,min=50,max=10000,step=10}\n"
++        "rm.setting_float{id='scene_28',default=1,min=0,max=2,step=0.05}\n"
++        "rm.setting_float{id='scene_29',default=0.25,min=0.05,max=0.8,step=0.025}\n"
 +        "rm.setting_action{id='restore',fn=function() rm.reset_settings() end}\n");
 +    start(ids, 2);
 +    float p[RM_SCENE_PARAMS];
@@ -1375,6 +1650,11 @@ index d5372d8..108c6e6 100644
 +    rm_ui_set_float("rm.filter-controls.scene_23", 0.5);
 +    rm_ui_set_float("rm.filter-controls.scene_24", 1.5);
 +    rm_ui_adjust("rm.filter-controls.scene_25", 1);
++    CHECK(p[26] == 1 && p[27] == 600 && p[28] == 1 && p[29] == 0.25f);
++    rm_ui_set_choice("rm.filter-controls.scene_26", 2);
++    rm_ui_set_float("rm.filter-controls.scene_27", 2000);
++    rm_ui_set_float("rm.filter-controls.scene_28", 0.5);
++    rm_ui_set_float("rm.filter-controls.scene_29", 0.125);
 +    rm_ui_adjust("rm.filter-controls.scene_22", 1);
 +    rm_ui_set_float("rm.filter-controls.scene_21", 35);
 +    rm_ui_set_float("rm.filter-controls.gain", 2.5);
@@ -1384,6 +1664,7 @@ index d5372d8..108c6e6 100644
 +    runtime_mods_frame(.016f);
 +    CHECK(rm_render_scene_options(p) && p[0] == 2.5f && p[7] == 0 && p[15] == 0 && p[21] == 35.f && p[22] == 1);
 +    CHECK(p[23] == 0.5f && p[24] == 1.5f && p[25] == 1);
++    CHECK(p[26] == 2 && p[27] == 2000 && p[28] == 0.5f && p[29] == 0.125f);
 +    rm_ui_adjust("rm.filter-controls.scene_enabled", -1);
 +    runtime_mods_frame(.016f);
 +    CHECK(!rm_render_scene_options(p));
@@ -1393,6 +1674,7 @@ index d5372d8..108c6e6 100644
 +    runtime_mods_frame(.016f);
 +    CHECK(rm_render_scene_options(p) && p[0] == 1.25f && p[7] == 1 && p[15] == 1 && p[21] == -45.f && p[22] == 0);
 +    CHECK(p[23] == 1.f && p[24] == 0.75f && p[25] == 0);
++    CHECK(p[26] == 1 && p[27] == 600 && p[28] == 1 && p[29] == 0.25f);
 +    rm_render_watch_scene(ids[1]);
 +    CHECK(!rm_render_scene_options(p));
 +    CHECK(rm_ui_save() == 0 && !rm_ui_dirty());
@@ -1401,6 +1683,7 @@ index d5372d8..108c6e6 100644
 +    start(ids, 2);
 +    rm_render_watch_scene(ids[0]);
 +    CHECK(rm_render_scene_options(p) && p[0] == 1.25f && p[7] == 1 && p[15] == 1);
++    CHECK(p[26] == 1 && p[27] == 600 && p[28] == 1 && p[29] == 0.25f);
 +    rm_render_watch_scene(ids[1]);
 +    CHECK(!rm_render_scene_options(p));
 +    stop();
@@ -1409,7 +1692,7 @@ index d5372d8..108c6e6 100644
  static void test_f1_events(void) {
      printf("\n== F1 rows / dirty / Save / Reset / Discard / persistence / locales / events ==\n");
      const char *ids[] = {"hit-info"};
-@@ -3255,14 +3311,11 @@ static void native_entry_case(const char *extra, const char *expected) {
+@@ -3255,14 +3323,11 @@ static void native_entry_case(const char *extra, const char *expected) {
      stop();
  }
  
@@ -1427,7 +1710,7 @@ index d5372d8..108c6e6 100644
      native_entry_case(extra, expected);
  }
  
-@@ -3305,7 +3358,9 @@ static void test_native_views(void) {
+@@ -3305,7 +3370,9 @@ static void test_native_views(void) {
      abi_case(18, "", NULL);                                        // undeclared default {17,13} never gets v18
      // export 17..18: v18 is tried first; registering host state before failing forbids the v17 retry.
      {
@@ -1438,7 +1721,7 @@ index d5372d8..108c6e6 100644
          const char *ids[] = {"native-test"};
          start(ids, 1);
          CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1);
-@@ -4138,6 +4193,28 @@ static void test_native_scene_rim(RmSceneFrame *f) {
+@@ -4138,6 +4205,28 @@ static void test_native_scene_rim(RmSceneFrame *f) {
  }
  
  static void test_native_scene(void) {
@@ -1467,7 +1750,15 @@ index d5372d8..108c6e6 100644
      ScenePass pass = {0};
      scene_pass_begin(&pass, 1, 10, 20, true);
      for (int i = 0; i < 37; i++) scene_pass_draw(&pass, 4, true, false);  // mask
-@@ -8914,6 +8991,7 @@ int main(int argc, char **argv) {
+@@ -4478,6 +4567,7 @@ static void test_setting_types(void) {
+            fl ? fl->fmin : 0, fl ? fl->fmax : 0, fl ? fl->fstep : 0, ac ? ac->title : "?", ac ? ac->kind : 0, ac ? ac->action : 0);
+     CHECK(tx && tx->kind == RM_UI_TEXT && !strcmp(tx->value, "Hunter"));
+     CHECK(fl && fl->kind == RM_UI_FLOAT && !strcmp(fl->value, "1.50") && fl->fmin == 0 && fl->fmax == 10 && fl->fstep == 0.5);
++    CHECK(fl && fl->fdefault == 1.5);
+     CHECK(ac && ac->kind == RM_UI_ACTION && ac->action && !strcmp(ac->title, "Ping"));
+     CHECK(!strcmp(rm_ui_get_text("rm.types.label"), "Hunter"));
+     CHECK(rm_ui_get_float("rm.types.rate") == 1.5);
+@@ -8914,6 +9004,7 @@ int main(int argc, char **argv) {
      test_drop_in_and_stale();
      test_trust_full_lua();
      test_f1_events();
@@ -1475,3 +1766,70 @@ index d5372d8..108c6e6 100644
      test_style_routing();
      test_hook_chain();
      test_hook_write_merge();
+diff --git a/tests/test_settings_panel.cpp b/tests/test_settings_panel.cpp
+index 33941dd..bec8929 100644
+--- a/tests/test_settings_panel.cpp
++++ b/tests/test_settings_panel.cpp
+@@ -340,7 +340,7 @@ static void rm_fake_rows(int page, int language, RmUiEmit emit, void *ctx) {
+     snprintf(r.id, sizeof r.id, "rm.test.rate");
+     snprintf(r.title, sizeof r.title, "Test rate");
+     snprintf(r.value, sizeof r.value, "%.2f", rm_float_cur);
+-    r.kind = RM_UI_FLOAT, r.enabled = 1, r.fmin = 0, r.fmax = 10, r.fstep = 0.5;
++    r.kind = RM_UI_FLOAT, r.enabled = 1, r.fmin = 0, r.fmax = 10, r.fstep = 0.5, r.fdefault = 1.5;
+     emit(ctx, &r);
+     memset(&r, 0, sizeof r);
+     snprintf(r.id, sizeof r.id, "rm.test.run");
+@@ -2084,6 +2084,53 @@ int main() {
+         selected("rm.test.rate");
+         press(ImGuiKey_GamepadDpadRight);  // 1.5 + 0.5
+         assert(rm_float_cur == 2.0);
++        idle(4);
++        ImRect rate = focused_row_rect("rm.test.rate");
++        float cy = rate.GetCenter().y;
++        click_at(rate.Min.x + 10, cy);  // label just focuses
++        assert(rm_float_cur == 2.0);
++        io.AddMousePosEvent(rate.GetCenter().x, cy);
++        idle();
++        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
++        idle();
++        io.AddMousePosEvent(rate.Min.x + rate.GetWidth() * .68f, cy);
++        idle();
++        assert(rm_float_cur > 0 && rm_float_cur < 10 && std::floor(rm_float_cur * 2) == rm_float_cur * 2);
++        io.AddMousePosEvent(rate.Max.x + 5, cy);
++        idle();
++        assert(rm_float_cur == 10);
++        io.AddMousePosEvent(rate.Min.x - 5, cy);
++        idle();
++        assert(rm_float_cur == 0);
++        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
++        idle();
++        clear_mouse();
++        selected("rm.test.rate");
++        press(ImGuiKey_RightArrow);
++        assert(rm_float_cur == .5);
++        confirm();  // precise entry also works from a controller
++        selected("key.0");
++        io.AddInputCharactersUTF8("11");
++        idle();
++        press(ImGuiKey_Enter);
++        selected("key.0");
++        assert(rm_float_cur == .5);
++        back();
++        idle(4);
++        rate = focused_row_rect("rm.test.rate");
++        float digit = rate.Max.x - rate.GetHeight() * 1.6f;
++        click_at(digit, rate.GetCenter().y);
++        selected("key.0");
++        io.AddInputCharactersUTF8("3.125");
++        idle();
++        press(ImGuiKey_Enter);
++        idle(4);
++        selected("rm.test.rate");
++        assert(rm_float_cur == 3.125);
++        rate = focused_row_rect("rm.test.rate");
++        click_at(rate.Max.x - rate.GetHeight() * .45f, rate.GetCenter().y);
++        assert(rm_float_cur == 1.5 && rm_bool_cur == 0 && rm_choice_cur == 1);
++        clear_mouse();
+         down();
+         selected("rm.test.run");
+         confirm();

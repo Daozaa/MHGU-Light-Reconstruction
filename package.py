@@ -7,17 +7,18 @@ import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 HERE = Path(__file__).resolve().parent
-STEM = "MHGUXX_Light_Reconstruction_v0.5.1_Relink_Win64"
+STEM = "MHGUXX_Light_Reconstruction_v0.6.0_Relink_Win64"
 MOD = "runtime_mods/diffuse-gi/"
-FILES = [MOD + x for x in ("mod.ini", "main.lua", "shaders/scene.normal.glsl", "shaders/scene.half.glsl", "shaders/scene.mix.glsl")]
+FILES = [MOD + x for x in ("mod.ini", "main.lua", "shaders/scene.normal.glsl", "shaders/scene.half.glsl", "shaders/scene.mix.glsl", "shaders/scene.post.glsl")]
 HOST = [
     "docs/RUNTIME-MOD-SHADERS.md", "runtime/camera_jitter.h", "runtime/hle/camera_jitter.c",
+    "runtime/settings_panel.cpp", "tests/test_settings_panel.cpp", "runtime/runtime_mod_ui.h",
     "runtime/main.c", "runtime/nvn/scene_pass.h", "runtime/nvn/vulkan/exec.c",
     "runtime/nvn/vulkan/mod_shaders.c", "runtime/nvn/vulkan/mod_shaders.h",
     "runtime/nvn/vulkan/scene_ray_query.h", "runtime/nvn/vulkan/device.c", "runtime/nvn/vulkan/shaders.c",
     "runtime/nvn/vulkan/vk.h", "runtime/runtime_mod_internal.h", "runtime/runtime_mod_lua.c",
     "runtime/nvn/vulkan/scene_filter.h", "runtime/runtime_mod.c", "runtime/runtime_render_hooks.h",
-    "tests/mod-shaders/first/shaders/scene.normal.glsl",
+    "tests/mod-shaders/first/shaders/scene.normal.glsl", "tests/mod-shaders/first/shaders/scene.post.glsl",
     "tests/mod-shaders/first/shaders/scene.half.glsl", "tests/mod-shaders/first/shaders/scene.mix.glsl",
     "tests/mod-shaders/second/shaders/scene.mix.glsl", "tests/test_mod_shaders.c", "tests/test_runtime_mod.c",
 ]

@@ -52,6 +52,13 @@ def run(a):
         ids.append("diffuse-gi")
         if a.config:
             (target / "config.ini").write_text("\n".join(a.config) + "\n", encoding="utf-8")
+        config = target / "config.ini"
+        opts = {}
+        if config.is_file():
+            for line in config.read_text(encoding="utf-8-sig").splitlines():
+                key, sep, value = line.partition("=")
+                if sep:
+                    opts[key.strip()] = value.strip()
         if a.reset:
             # Instrument only this run's Lua copy. Exercise the actual F1 callback in a running scene.
             lua = target / "main.lua"
@@ -68,6 +75,10 @@ rm.event('host.frame',function()
         assert(math.abs(rm.config_get_float('scene_12') - 0.10) < 0.001)
         assert(rm.config_get_choice('scene_4') == '合成')
         assert(rm.config_get_choice('scene_16') == '自然')
+        assert(rm.config_get_choice('scene_26') == '关闭')
+        assert(math.abs(rm.config_get_float('scene_27') - 600) < 0.001)
+        assert(math.abs(rm.config_get_float('scene_28') - 0.90) < 0.001)
+        assert(math.abs(rm.config_get_float('scene_29') - 0.30) < 0.001)
         assert(math.abs(rm.config_get_float('scene_23') - 1.2) < 0.001)
         assert(math.abs(rm.config_get_float('scene_24') - 1.0) < 0.001)
         assert(rm.config_get_bool('scene_14') and rm.config_get_bool('scene_15'))
@@ -76,8 +87,8 @@ rm.event('host.frame',function()
 end)
 """
             lua.write_text(source, encoding="utf-8")
-        if a.invalid or a.invalid_normal:
-            bad = "scene.normal.glsl" if a.invalid_normal else "scene.mix.glsl"
+        if a.invalid or a.invalid_normal or a.invalid_post:
+            bad = "scene.post.glsl" if a.invalid_post else ("scene.normal.glsl" if a.invalid_normal else "scene.mix.glsl")
             (target / "shaders" / bad).write_text("vec4 relink_filter(ivec2 p){return bad_code;}\n")
     (target.parent / "enabled.txt").write_text("\n".join(ids) + "\n")
     ctrl = out / "control.txt"
@@ -155,6 +166,40 @@ end)
                     send("gpuprof")
                     time.sleep(.45)
             shot("scene")
+            if a.talk:
+                # From the village entrance in the reference save.
+                send("STICK_UP 265")
+                time.sleep(4.9)
+                send("A 6")
+                time.sleep(2.0)
+                shot("talk")
+            if a.f1:
+                def key(name):
+                    send(f"keyev {name} 1")
+                    time.sleep(.08)
+                    send(f"keyev {name} 0")
+                    time.sleep(.23)
+
+                def pad(name, count=1):
+                    for _ in range(count):
+                        send(name + " 4")
+                        time.sleep(.22)
+
+                key("F1")
+                time.sleep(.6)
+                pad("L", 4)
+                pad("DOWN")
+                key("Return")
+                pad("DOWN", ids.index("diffuse-gi"))
+                key("Return")
+                pad("DOWN")
+                key("Return")
+                pad("DOWN", 4)
+                shot("sliders")
+                pad("RIGHT")
+                shot("stepped")
+                key("Return")
+                shot("number")
             if a.walk_hub:
                 # At the entrance translucent draws are always present. Walk deep
                 # into the plaza and across the counter where they disappear.
@@ -187,7 +232,7 @@ end)
                   ("[shader-mod]", "[rm:diffuse-gi]", "Runtime Mods summary", "[crash]", "shader error", "failed to load"))))
             if not a.stock:
                 assert "registered scene filter" in s
-                expect = not (a.invalid or a.invalid_normal or a.msaa > 1 or "scene_enabled=false" in a.config)
+                expect = not (a.invalid or a.invalid_normal or a.msaa > 1 or opts.get("scene_enabled") == "false")
                 assert ("scene filter applied" in s) == expect
                 if a.profile:
                     assert ("Runtime Mod scene filter" in s) == expect, "Verify the current scene, not only the first village"
@@ -197,7 +242,22 @@ end)
                     assert "normals 1" in s
                 if expect and a.legacy:
                     assert "normals 0" in s
-                wants_rt = "scene_7=true" in a.config and expect
+                wants_rt = opts.get("scene_7") == "true" and expect
+                if expect and (target / "shaders/scene.post.glsl").exists():
+                    mode = {"关闭": 0, "自动": 1, "手动": 2}[opts.get("scene_26", "关闭")]
+                    enabled = bool(mode) and float(opts.get("scene_28", "0.90")) > 0
+                    before = s.split("Scene defaults restored")[0]
+                    assert ("scene post unavailable" in before) == (a.invalid_post and enabled)
+                    assert ("scene post active" in before) == (enabled and not a.invalid_post)
+                    if enabled and not a.invalid_post:
+                        assert f"scene post active mode {mode} " in before
+                    if a.reset:
+                        after = s.split("Scene defaults restored", 1)[1]
+                        assert "scene post active" not in after
+                        if enabled and not a.invalid_post:
+                            assert "scene post off mode 0 " in after
+                elif not expect:
+                    assert "scene post active" not in s
                 assert ("scene ray query active" in s) == (wants_rt and not a.no_ray_query)
                 if wants_rt and a.no_ray_query:
                     assert "ray query unavailable, using screen-space lighting" in s
@@ -228,10 +288,13 @@ if __name__ == "__main__":
     p.add_argument("--config", action="append", default=[])
     p.add_argument("--visit", choices=("hub","bherna"))
     p.add_argument("--walk-hub", action="store_true")
+    p.add_argument("--talk", action="store_true", help="Capture village dialogue from the Bherna reference position")
+    p.add_argument("--f1", action="store_true", help="Capture the Runtime-Mod sliders and precise entry on desktop")
     p.add_argument("--trace", action="store_true")
     p.add_argument("--camera-log", action="store_true")
     p.add_argument("--no-ray-query", action="store_true")
     p.add_argument("--legacy", action="store_true", help="Check a legacy two-pass source with the new host")
+    p.add_argument("--invalid-post", action="store_true", help="Check lighting survives optional post shader failure")
     p.add_argument("--invalid-normal", action="store_true", help="Verify normal prepass failure handling")
     p.add_argument("--reset", action="store_true", help="Test the Lua reset callback with --config scene_7=true")
     for k in ("dump", "stock", "invalid", "move", "compat", "profile", "snapshot"):
