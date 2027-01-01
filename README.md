@@ -1,20 +1,46 @@
-# 光线重构 · Light Reconstruction 0.7.0
+# 光线重构 · Light Reconstruction 0.7.1
 
 适用于 MHGU 1.4.0 和 Windows x64 版 MHGUXX-Relink。使用 Vulkan，关闭 MSAA。无需 Forge 或命令行。景深、硬件光追与 DLSS 5 默认关闭。
 
 ## 安装
 
-先退出游戏，保留原 EXE 以便恢复。已装旧版可以覆盖同名文件，保留原有 config.ini、启用列表和存档。
+先退出游戏。已装 0.7.0 的玩家只需将 [RuntimeMod.zip](https://github.com/Daozaa/MHGU-Light-Reconstruction/releases/download/v0.7.1/MHGUXX_Light_Reconstruction_v0.7.1_RuntimeMod.zip) 解压到 `runtime_mods`，覆盖同名文件即可获得着色器优化。配置、启用列表、存档和独立安装的神经渲染组件都会保留。
 
-- **需要水面修复和完整菜单**，将 Upgrade_Win64.zip 解压到有 mhguxx-relink.exe 的游戏根目录。这个包包含 Scene FX 8 宿主和模组，适配 Windows 1.1-preview 游戏库。不要覆盖使用其他游戏库的自定义宿主。
+- **需要配套宿主**，先保留原 EXE，再将 [Upgrade_Win64.zip](https://github.com/Daozaa/MHGU-Light-Reconstruction/releases/download/v0.7.1/MHGUXX_Light_Reconstruction_v0.7.1_Upgrade_Win64.zip) 解压到有 mhguxx-relink.exe 的游戏根目录。这个包包含 Scene FX 8 宿主和模组，适配 Windows 1.1-preview 游戏库。不要覆盖使用其他游戏库的自定义宿主。
 - **已经使用 Scene FX 8 或兼容宿主**，把 RuntimeMod.zip 解压到 runtime_mods 文件夹。最终路径为 runtime_mods/diffuse-gi/mod.ini。仅替换 Lua 和 GLSL 无法更新旧宿主的绘制顺序。
 - 使用原快捷方式启动。如果曾停用模组，请在 F1 启用后重启。卸载时移除 diffuse-gi 目录并还原原 EXE。可选的 LightReconstruction/NR 目录可以单独移除。
+
+## 0.7.1 性能更新
+
+- **间接光与遮蔽** 先更新每个方向的遮挡角，再判断是否需要读取发光面的颜色和法线。保留细小角度变化对后续采样的影响。反射和接触阴影步进只检查投影是否出界，反射命中点仍计算边缘淡出。
+- **最终合成** 按 3×3、5×5、7×7 分别处理双边滤波，材质细节仍按原顺序读取八个位置。GI 和 RTX 对比时，只有跨越分界线或靠近屏幕边缘的区域需要逐点检查。
+- **左原图 · 右合成** 跳过左侧不会显示的光照计算，保留分界线附近三列半分辨率样本，供右侧最大半径的滤波使用。该优化只用于整套光照的左右对比。
+
+三档采样数、半径、精度、渲染分辨率及所有默认值保持不变。无需重置 F1 设置。
+
+升级包同步了宿主审查修复。F1 关闭全局光照后，宿主跳过额外的透明层前通道切换。神经渲染分屏成功时才限制景深采样边界。纯模组包无需更换宿主，旧宿主的行为则随原版本保留。
+
+## 0.7.1 实测
+
+RTX 5070 Ti Laptop、驱动 617.42、Windows x64、Vulkan、2560×1600 内部渲染。固定在结云浴场，使用同一份离线存档，关闭 MSAA、景深和神经渲染。
+
+**正式宿主** 用同一个 Scene FX 8 宿主，均衡档、RTX 关闭，按 0.7.0 → 0.7.1 → 0.7.1 → 0.7.0 各跑 24 帧。每版合计 48 帧。整组滤镜 GPU 耗时中位数从 **3.1685 ms 降至 2.9975 ms**，下降约 **5.4%**。新版第二轮有波动，最高 4.170 ms，两版均值分别为 3.203 和 3.218 ms。这次测试没有显示均值改善，也无法据此推算整场帧率。
+
+**同帧对照** 另用本地测试宿主，将同一帧颜色和深度交给两版着色器，交替执行顺序。下表是每帧法线、光照、全分辨率合成三段时间之和的中位数，每项 24 帧。两版共用的颜色复制和 RTX 加速结构构建未计入此表。测试宿主包含额外的同步与计时，数据应在同一行内比较。
+
+| 均衡档 | 0.7.0 | 0.7.1 |
+| --- | ---: | ---: |
+| 默认合成 | 3.450 ms | 3.244 ms |
+| RTX 合成 | 4.380 ms | 4.225 ms |
+| 左原图 · 右合成 | 3.072 ms | 1.664 ms |
+
+这三种模式各抽取两帧，逐字节比较全分辨率 RGBA8 合成结果，六组均一致。另用主安装的离线副本加载五个模组，并验证 RTX、自动景深与 DLSS 5 分屏同时启用，确认原生分辨率推理成功。F1 关闭光照期间无额外通道切换。测试范围限于上述机位和硬件。Windows 宿主的原生 ABI、着色器、设置面板测试通过，Runtime Mod 检查 3350 项通过。缺少 wamrc，跳过可选 AOT 测试。
 
 ## 水面与透明材质
 
 在结云村集会浴场，水面已经盖住岩石，旧滤镜仍依据池底深度给水面叠加暗边。新版在透明层前对不透明场景做光照和景深，水纹、雾气和瀑布随后按游戏原有透明度叠加。水下本来就能看到的内容会保留。地面、脚底接触阴影和 AO 参数都保留。适用于经过深度测试且不写深度的后续透明批次，提前绘制或自行写深度的特殊材质仍可能有差异。
 
-场景滤镜需要 Relink #106，滑块需要 #109，景深需要 #111，菜单分类需要 #113。透明层顺序见 [Relink #123](https://github.com/MHRelink/MHGUXX-Relink/pull/123)，可选神经渲染后端见 [Relink #128](https://github.com/MHRelink/MHGUXX-Relink/pull/128)。Scene FX 8 已包含这两项。旧宿主可显示平铺设置，缺少神经渲染接口时只有状态提示。
+场景滤镜需要 Relink #106，滑块需要 #109，景深需要 #111，菜单分类需要 #113。透明层顺序 [Relink #123](https://github.com/MHRelink/MHGUXX-Relink/pull/123) 和可选神经渲染后端 [Relink #128](https://github.com/MHRelink/MHGUXX-Relink/pull/128) 均已合入上游。配套的 Scene FX 8 含这两项功能。神经渲染需在构建时启用 `SCENE_NR=033`，默认构建只显示状态提示。
 
 ## F1 设置
 
@@ -147,7 +173,8 @@ Relink 宿主及其补丁沿用上游木兰宽松许可证第 2 版（MulanPSL-2
 ## 本地开发
 
 - 源码包的 `host.patch` 包含透明绘制顺序和可选的 Win64 神经渲染后端，基于 MHRelink/MHGUXX-Relink 提交 `a39aa2c580d9a593076ceeb20363c34d21bc59bd`。用 git -c core.autocrlf=false 检出并执行 `git apply host.patch`。构建游戏库标识须与现有游戏库一致。
-- 按上游配置 MSYS2 UCRT64、Clang、Rust 和依赖。构建宿主可运行 `make -j16 SDL3=system SCENE_NR=033 VERSION=1.1-preview.scene-fx.8 build/mhguxx-relink.exe`。验证命令为 `make SDL3=system SCENE_NR=033 test-native-abi test-mod-shaders test-runtime-mod test-settings-panel`。运行 `python package.py --dist <目录>` 生成纯模组包。附上 `--repo <已构建的宿主仓库> --qa <回归脚本>` 可同时打包宿主升级与完整源码。
+- 按上游配置 MSYS2 UCRT64、Clang、Rust 和依赖。构建宿主可运行 `make -j16 SDL3=system SCENE_NR=033 VERSION=1.1-preview.scene-fx.8-review build/mhguxx-relink.exe`。验证命令为 `make SDL3=system SCENE_NR=033 test-native-abi test-mod-shaders test-runtime-mod test-settings-panel`。运行 `python package.py --dist <目录>` 生成纯模组包。附上 `--repo <已构建的宿主仓库> --qa <回归脚本>` 可同时打包宿主升级与完整源码。
 - `runtime_mods/diffuse-gi/main.lua` 管理默认值，着色器在 `shaders` 下。修改文件后重启，保存后的设置在模组目录的 `config.ini`。
+- 固定机位下加上 `--profile --profile-pairs 12` 可请求 12 组双帧 GPU 计时，脚本输出实收帧数、中位数和范围。用 `--opaque-toggle` 在可见水面等透明物体的场景检查 F1 关闭与重新开启期间的通道切换。
 - 默认配置可用于关闭景深的对照。用 `--config scene_26=自动` 测试自动对焦，或用 `--config scene_26=手动 --config scene_27=2100` 测试手动对焦。开启景深后可用 `--invalid-post` 验证故障回退。`--config scene_30=开启 --neural on` 验证模型推理。移除可选组件的隔离副本用 `--neural fallback`。`--f1` 按 Windows 默认菜单顺序截图，`--talk` 用于村口预设站位。请分开测试。
 - 源码包中的 `qa/relink_diffuse_gi.py` 用于离线回归。须按本机目录指定 --game、--host、--source 与 --fixture，并准备 qa/runs。--snapshot 会复制测试存档和已启用模组。--config scene_7=true 可测试光追，搭配 --no-ray-query 可验证回退。使用 `--visit bherna` 或 `--visit hub` 可切换到贝尔纳村或离线集会所。`--walk-hub` 自动前往集会所并检查移动时的光照连续性，建议配合 `--snapshot --size 2560x1600 --profile`，从结云村、贝尔纳村或集会所开始。`--trace` 或环境变量 `MHGU_SCENE_FILTER_TRACE=1` 会逐帧记录合成，仅建议排查问题时启用。测试输出包含本机数据，请留在本地。

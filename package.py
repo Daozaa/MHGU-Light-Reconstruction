@@ -7,7 +7,7 @@ import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 HERE = Path(__file__).resolve().parent
-STEM = "MHGUXX_Light_Reconstruction_v0.7.0"
+STEM = "MHGUXX_Light_Reconstruction_v0.7.1"
 MOD = "runtime_mods/diffuse-gi"
 FILES = ("mod.ini", "main.lua", "settings_groups.ini", "shaders/scene.normal.glsl", "shaders/scene.half.glsl",
          "shaders/scene.mix.glsl", "shaders/scene.post.glsl")

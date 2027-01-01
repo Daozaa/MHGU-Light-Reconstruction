@@ -17,8 +17,8 @@ vec3 positionAt(ivec2 p, vec2 scale) {
 // Only borrow the emitter normal if its half-resolution representative
 // belongs to the same surface. Thin details retain the game's shading.
 vec3 normalAt(ivec2 p, vec3 center, vec2 scale, ivec2 limit) {
-    ivec2 q = min((p/2)*2+1,limit);
-    vec4 m = texelFetch(sceneNormals,p/2,0);
+    ivec2 q = min(p|ivec2(1),limit);
+    vec4 m = texelFetch(sceneNormals,p>>1,0);
     float dz = abs(positionAt(q,scale).z-center.z)/center.z;
     return m.xyz*(1.0-smoothstep(0.002,0.009,dz))*m.w;
 }
@@ -31,6 +31,11 @@ const vec3 Y = vec3(0.2126,0.7152,0.0722);
 
 vec2 projectUV(vec3 p) {
     return 0.5 + 0.5 * p.xy / (p.z * scene.projection.xy);
+}
+// Only the final reflection hit needs the smooth fade. Marching rays
+// just test whether the edge weight is nonzero.
+bool outside(vec2 uv) {
+    return any(lessThanEqual(uv,vec2(0))) || any(greaterThanEqual(uv,vec2(1)));
 }
 float edgeWeight(vec2 uv) {
     vec2 d = min(uv,1.0-uv);
@@ -63,7 +68,7 @@ vec4 reflection(vec3 P, vec3 N, vec3 base, ivec2 size, float phase) {
         float t = 2.0*bias + range*stepT*stepT;
         vec3 Q = origin + R*t;
         vec2 uv = projectUV(Q);
-        if (edgeWeight(uv) <= 0.0 || Q.z <= scene.projection.z) break;
+        if (outside(uv) || Q.z <= scene.projection.z) break;
         float gap = Q.z - viewZ(texelFetch(sceneDepth,ivec2(uv*vec2(size)),0).r);
         if (gap < 0.0) { prev = t; continue; }
         if (prev == 0.0) break;
@@ -109,7 +114,7 @@ float contactShadow(vec3 P, vec3 N, ivec2 size, float phase) {
         float t = (float(i)+0.4+0.6*phase)/float(count);
         vec3 Q = P + N*(0.002*P.z) + L*(reach*t);
         vec2 uv = projectUV(Q);
-        if (edgeWeight(uv)<=0.0) break;
+        if (outside(uv)) break;
         float dz = Q.z-viewZ(texelFetch(sceneDepth,ivec2(uv*vec2(size)),0).r);
         float block = smoothstep(0.001*P.z,0.005*P.z,dz)*(1.0-smoothstep(0.26,0.72,dz/reach));
         shade = max(shade,block*(1.0-t*t));
@@ -210,7 +215,7 @@ void traceDiffuse(vec3 P, vec3 N, ivec2 size, float radius, float aoRadius,
         vec3 hit = origin+t*dir;
         if (hit.z <= scene.projection.z) continue;
         vec2 uv = projectUV(hit);
-        if (edgeWeight(uv)<=0.0) continue;
+        if (outside(uv)) continue;
         ivec2 at = ivec2(uv*vec2(size));
         float z = viewZ(texelFetch(sceneDepth,at,0).r);
         float confidence = 1.0-smoothstep(0.004,0.023,abs(hit.z-z)/hit.z);
@@ -230,6 +235,9 @@ void traceDiffuse(vec3 P, vec3 N, ivec2 size, float radius, float aoRadius,
 vec4 relink_filter(ivec2 pixel) {
     ivec2 size = textureSize(sceneDepth,0), limit = size-1;
     ivec2 at = min(2*pixel+1,limit);
+    // Original-vs-lit comparison only reads half-res light on the right.
+    // Keep the three columns the largest reconstruction kernel can reach.
+    if (scene.q.x==3.0 && pixel.x+3<(size.x>>2)) return vec4(0.0);
     float depth = texelFetch(sceneDepth,at,0).r;
     if (depth >= 0.999999 || depth <= 0.0) return vec4(0.0);
     vec2 scale = (2.0*scene.projection.xy)/vec2(size);
@@ -301,7 +309,8 @@ vec4 relink_filter(ivec2 pixel) {
                     distancePx = 1.5+mix(rPixels,outer,u);
                 }
                 ivec2 q = at+ivec2(round(axis*distancePx));
-                if (any(lessThan(q,ivec2(0))) || any(greaterThan(q,limit))) break;
+                // A negative coordinate also exceeds the limit as an unsigned value.
+                if (any(greaterThan(uvec2(q),uvec2(limit)))) break;
                 float z = texelFetch(sceneDepth,q,0).r;
                 if (z >= 0.999999 || z <= 0.0) continue;
                 vec3 Q = unproject(q,scale,viewZ(z));
@@ -317,9 +326,11 @@ vec4 relink_filter(ivec2 pixel) {
                     closeAO = max(closeAO,angular*max(0.0,1.0-8.0*u));
                     wideAO = max(wideAO,angular*max(0.0,1.0-u));
                 }
-                if (!needBounce || d2 > radius*radius || cosine <= horizon) continue;
-                float delta = max(cosine-horizon,0.0);
-                horizon = max(cosine,horizon);
+                // Update even sub-threshold increments, but branch only for
+                // emitters that actually require normal and colour samples.
+                float next = needBounce && d2<=radius*radius ? max(cosine,horizon) : horizon;
+                float delta = next-horizon;
+                horizon = next;
                 if (delta < 0.002) continue;
                 float falloff = 1.0-smoothstep(0.12,1.0,d2/(radius*radius));
                 vec3 emitterN = normalAt(q,Q,scale,limit);

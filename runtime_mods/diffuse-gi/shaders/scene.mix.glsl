@@ -14,22 +14,25 @@ vec3 texel(ivec2 p) { return texelFetch(sceneColor,p,0).rgb*2.1; }
 
 // Compare the pixel to two scales of nearby color on the same surface.
 // A bounded log-like difference cannot paint a bright fringe against the sky.
+void detailTap(ivec2 q, ivec2 limit, float depth, float nz, float lum,
+               inout float total, inout float weight) {
+    q = clamp(q,ivec2(0),limit);
+    float dz = abs(rawZ(q)-depth)/nz;
+    float w = 1.0-smoothstep(0.004,0.022,dz);
+    float ref = dot(texel(q),luma);
+    float diff = (lum-ref)/(0.10+lum+ref);
+    total += w*clamp(diff,-0.34,0.34);
+    weight += w;
+}
+
 float detailAt(ivec2 p, ivec2 limit, float depth, float nz, float lum) {
     float total = 0.0, weight = 1.0;
     float radius = max(1.0,float(limit.y+1)/1600.0);
-    for (int i=0;i<2;i++) {
-        ivec2 d = i==0 ? ivec2(round(radius*3.0),0.0) : ivec2(round(radius*10.0));
-        for (int j=0;j<4;j++) {
-            ivec2 q = clamp(p+d,ivec2(0),limit);
-            float dz = abs(rawZ(q)-depth)/nz;
-            float w = 1.0-smoothstep(0.004,0.022,dz);
-            float ref = dot(texel(q),luma);
-            float diff = (lum-ref)/(0.10+lum+ref);
-            total += w*clamp(diff,-0.34,0.34);
-            weight += w;
-            d = ivec2(-d.y,d.x);
-        }
-    }
+    int a = int(round(radius*3.0)), b = int(round(radius*10.0));
+#define DETAIL(X,Y) detailTap(p+ivec2(X,Y),limit,depth,nz,lum,total,weight)
+    DETAIL(a,0); DETAIL(0,a); DETAIL(-a,0); DETAIL(0,-a);
+    DETAIL(b,b); DETAIL(-b,b); DETAIL(-b,-b); DETAIL(b,-b);
+#undef DETAIL
     return total/weight;
 }
 
@@ -162,27 +165,36 @@ vec4 relink_filter(ivec2 at) {
     bool denoise = (!rtSplit || at.x>=center) && scene.q.w > 0.5 && (mode == 6 || mode == 7 || mode == 8 || mode <= 3);
     int r = (scene.q.y < 0.5 ? 1 : 2) + (denoise ? 1 : 0);
     float spatial = denoise ? 0.061 : 0.105;
-    // The common interior needs neither tap clamping nor split tests.
-    // Keep the exact sample order, per-tap Z and bilateral weights at the borders.
+    // Even in split mode the interior is safe when the entire footprint
+    // is on one side. hi and the split are full-res, lo is half-res.
     ivec2 anchor = at>>1;
-    bool interior = !split && all(greaterThanEqual(anchor,ivec2(r))) &&
-                    all(lessThanEqual((anchor+r)*2+1,limit));
-    // Constant column offsets let the GPU schedule multiple independent
-    // texture reads per iteration. The 5x5 and 7x7 kernels share the
-    // same centre five columns. No radius, precision or tap-count change.
-    if (interior && composite && r >= 2) {
-        for (int y=-r; y<=r; y++) {
-            ivec2 row = anchor + ivec2(0,y);
+    ivec2 lo = anchor-r, hi = (anchor+r)*2+1;
+    bool interior = all(greaterThanEqual(lo,ivec2(0))) && all(lessThanEqual(hi,limit)) &&
+                    (!split || (at.x<center ? hi.x<center : lo.x*2+1>=center));
+    // Keep the per-tap order while choosing the kernel just once per pixel.
+    if (interior && composite) {
 #define COL(X) accumulateTap(at,row+ivec2(X,0),row*2+ivec2(2*(X)+1,1),z,nz,sigma,slope,spatial,true,sum,normals,weights,visibilityLoss)
-            if (r == 3) COL(-3);
-            COL(-2);
-            COL(-1);
-            COL(0);
-            COL(1);
-            COL(2);
-            if (r == 3) COL(3);
-#undef COL
+#define ROW3 COL(-1); COL(0); COL(1)
+#define ROW5 COL(-2); ROW3; COL(2)
+        if (r==2) {
+            for (int y=-2;y<=2;y++) {
+                ivec2 row = anchor+ivec2(0,y);
+                ROW5;
+            }
+        } else if (r==3) {
+            for (int y=-3;y<=3;y++) {
+                ivec2 row = anchor+ivec2(0,y);
+                COL(-3); ROW5; COL(3);
+            }
+        } else {
+            for (int y=-1;y<=1;y++) {
+                ivec2 row = anchor+ivec2(0,y);
+                ROW3;
+            }
         }
+#undef ROW5
+#undef ROW3
+#undef COL
     } else {
         for (int y=-r; y<=r; y++) {
             for (int x=-r; x<=r; x++) {

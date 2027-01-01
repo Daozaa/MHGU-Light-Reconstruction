@@ -3,6 +3,7 @@ import argparse
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import time
 from datetime import datetime
@@ -105,7 +106,7 @@ end)
                MHGU_PAD="__script_only_controller__", MHGU_HIDDEN="1", MHGU_NO_AUDIO="1",
                MHGU_LDN_SERVER="Off", MHGU_WINDOW=a.size, MHGU_RENDER=a.size, MHGU_MSAA=str(a.msaa),
                MHGU_NO_PREWARM="1", MHGU_QUICKHUNT=a.scene, MHGU_SYNC_SHADERS="1", MHGU_VK_STATS="1")
-    if a.trace or a.walk_hub:
+    if a.trace or a.walk_hub or a.opaque_toggle:
         env["MHGU_SCENE_FILTER_TRACE"] = "1"
     if a.camera_log:
         env["MHGU_SCENE_CAMERA_LOG"] = "1"
@@ -166,9 +167,17 @@ end)
                     shot("arrival")
                     wait("[discord] town " + str(a.visit_id), 6)
             if a.profile:
-                for _ in range(3):
+                profile_start = len(read())
+                for _ in range(a.profile_pairs):
                     send("gpuprof")
                     time.sleep(.45)
+                profile_log = read()[profile_start:]
+                samples = [float(t) for t in re.findall(
+                    r"\[gpuprof\]\s+([\d.]+) ms\s+Runtime Mod scene filter\b", profile_log)]
+                if samples:
+                    print(f"Scene filter GPU time over {len(samples)} frames "
+                          f"(median {statistics.median(samples):.4f} ms, "
+                          f"range {min(samples):.3f} to {max(samples):.3f} ms)")
             shot("scene")
             if a.neural:
                 log_text = read()
@@ -186,7 +195,7 @@ end)
                 send("A 6")
                 time.sleep(2.0)
                 shot("talk")
-            if a.f1:
+            if a.f1 or a.opaque_toggle:
                 def key(name):
                     send(f"keyev {name} 1")
                     time.sleep(.08)
@@ -208,12 +217,44 @@ end)
                 pad("DOWN")
                 key("Return")
                 shot("groups")
-                pad("DOWN", 9)
-                key("Return")
-                shot("neural")
-                pad("DOWN", 6)
-                key("Return")
-                shot("status")
+                if a.opaque_toggle:
+                    # The first row is the global scene switch. Keep the live F1
+                    # panel open so a single toggle updates the same scene.
+                    def scan(name, enabled):
+                        time.sleep(.30)
+                        shot(name + "-start")
+                        time.sleep(.85)
+                        shot(name + "-end")
+                        block = read().split("saved shots/" + name + "-start.png", 1)[1]
+                        block = block.split("saved shots/" + name + "-end.png", 1)[0]
+                        splits = re.findall(r"opaque split f=(\d+) pair=(\d+)", block)
+                        applied = re.findall(r"applied f=(\d+) pair=(\d+) .*?early=1", block)
+                        if enabled:
+                            # Take both boundaries away from the capture markers.
+                            # Every inner frame splits exactly once and draws early.
+                            frames = [int(frame) for frame, pair in splits][1:-1]
+                            assert len(frames) >= 10, (name, len(frames))
+                            assert frames == list(range(frames[0], frames[-1] + 1)), (name, frames)
+                            targets = [event for event in splits if frames[0] <= int(event[0]) <= frames[-1]]
+                            draws = [event for event in applied if frames[0] <= int(event[0]) <= frames[-1]]
+                            assert targets == draws, (name, targets, draws)
+                            return len(frames)
+                        assert not splits and "applied f=" not in block, block
+                        return 0
+
+                    initial = scan("lighting-on", True)
+                    pad("LEFT")
+                    scan("lighting-off", False)
+                    pad("RIGHT")
+                    restored = scan("lighting-restored", True)
+                    print(f"F1 off/on: {initial} initial and {restored} restored early split/draws, 0 splits while off")
+                if a.f1:
+                    pad("DOWN", 9)
+                    key("Return")
+                    shot("neural")
+                    pad("DOWN", 6)
+                    key("Return")
+                    shot("status")
                 key("F1")
             if a.walk_hub:
                 # At the entrance translucent draws are always present. Walk deep
@@ -250,19 +291,17 @@ end)
                 expect = not (a.invalid or a.invalid_normal or a.msaa > 1 or opts.get("scene_enabled") == "false")
                 assert ("scene filter applied" in s) == expect
                 if a.profile:
-                    assert ("Runtime Mod scene filter" in s) == expect, "Verify the current scene, not only the first village"
+                    assert bool(samples) == expect, "Verify the current scene, not only the first village"
                 if a.invalid or a.invalid_normal:
                     assert "scene filter unavailable" in s
                 if expect and (target / "shaders/scene.normal.glsl").exists():
                     assert "normals 1" in s
                 if expect and a.legacy:
                     assert "normals 0" in s
-                wants_rt = (opts.get("scene_7") == "true" and expect and
-                            opts.get("scene_4") not in ("表面法线", "仅反射"))
+                wants_rt = opts.get("scene_7") == "true" and expect
                 if expect and (target / "shaders/scene.post.glsl").exists():
                     mode = {"关闭": 0, "自动": 1, "手动": 2}[opts.get("scene_26", "关闭")]
-                    enabled = (bool(mode) and float(opts.get("scene_28", "0.90")) > 0 and
-                               opts.get("scene_4", "合成") in ("合成", "左原图 · 右合成"))
+                    enabled = bool(mode) and float(opts.get("scene_28", "0.90")) > 0
                     before = s.split("Scene defaults restored")[0]
                     assert ("scene post unavailable" in before) == (a.invalid_post and enabled)
                     assert ("scene post active" in before) == (enabled and not a.invalid_post)
@@ -302,11 +341,14 @@ if __name__ == "__main__":
     p.add_argument("--size", default="1280x720")
     p.add_argument("--msaa", type=int, default=1)
     p.add_argument("--delay", type=float, default=2.0)
+    p.add_argument("--profile-pairs", type=int, default=3, help="Number of two-frame GPU profiles to request with --profile")
     p.add_argument("--config", action="append", default=[])
     p.add_argument("--visit", choices=("hub","bherna"))
     p.add_argument("--walk-hub", action="store_true")
     p.add_argument("--talk", action="store_true", help="Capture village dialogue from the Bherna reference position")
     p.add_argument("--f1", action="store_true", help="Capture F1 groups, DLSSNR controls and renderer status")
+    p.add_argument("--opaque-toggle", action="store_true",
+                   help="Verify the actual opaque split, snapshot invalidation and early draw across F1 off/on")
     p.add_argument("--neural", choices=("on", "off", "fallback"), help="Assert the observed NR backend state")
     p.add_argument("--trace", action="store_true")
     p.add_argument("--camera-log", action="store_true")
@@ -320,6 +362,8 @@ if __name__ == "__main__":
     for k, default in (("game", GAME), ("source", SOURCE), ("host", BASE), ("fixture", FIXTURE)):
         p.add_argument("--" + k, type=lambda v: Path(v).resolve(), default=default)
     args = p.parse_args()
+    if args.profile_pairs < 1:
+        p.error("--profile-pairs must be positive")
     if args.walk_hub:
         args.visit = "hub"
     args.visit_id = 0 if args.visit == "hub" else 1

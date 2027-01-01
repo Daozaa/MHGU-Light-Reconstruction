@@ -20,10 +20,10 @@ index a14c6e6..aee9809 100644
  	@mkdir -p $(dir $@)
  	$(CC) $(RTFLAGS) -c $< -o $@
 diff --git a/docs/RUNTIME-MOD-SHADERS.md b/docs/RUNTIME-MOD-SHADERS.md
-index da41c25..8308707 100644
+index da41c25..13f600d 100644
 --- a/docs/RUNTIME-MOD-SHADERS.md
 +++ b/docs/RUNTIME-MOD-SHADERS.md
-@@ -163,3 +163,14 @@ Use the `gpuprof` control command for GPU measurements. Restart after changing s
+@@ -163,3 +163,22 @@ Use the `gpuprof` control command for GPU measurements. Restart after changing s
    同场叠加 Lua `rm.shader_patch(1, 0x7af34100, ...)` 时三者的 `applied` / `mod script patch` 日志均出现、无 shader 错误。
    证据：`evidence/p2/run195-pr45-merge.txt`、`run195-pr45-after.png`、`run195-pr45-replace.png`、`run195-pr45-merge.log.txt`。
  - 注意：pass 012 是最终合成着色器，因此修改它也会影响 HUD/菜单颜色（截图中 HUD 同样变色）；这是所选 shader 的作用域。其他 pass 的 shader 请按 `dump` 的 `shader-id` 选择。
@@ -37,13 +37,21 @@ index da41c25..8308707 100644
 +marker, the existing late pass is unchanged. The normal end-of-scene
 +fallback handles views with no translucent draws. Depth-writing materials
 +are still part of the opaque input. This is a draw-order heuristic.
++The F1 scene switch is checked before splitting the pass or invalidating the
++colour snapshot. Set `MHGU_SCENE_FILTER_TRACE=1` to log the split independently
++of a successful filter draw.
 +Older hosts compile the shaders and ignore the marker.
++
++To retest the live switch, enter a scene with the opt-in filter and visible
++alpha-blended geometry, then toggle the scene switch off and back on in F1.
++The off interval should have no opaque split lines. While on, an opaque split
++should have a matching early filter draw for the same frame and attachment pair.
 diff --git a/docs/SCENE-NR-033.md b/docs/SCENE-NR-033.md
 new file mode 100644
-index 0000000..a022dc7
+index 0000000..2a9a702
 --- /dev/null
 +++ b/docs/SCENE-NR-033.md
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,33 @@
 +# Experimental Win64 scene neural rendering
 +
 +This developer build option is off by default. Build on MSYS2 UCRT64 with
@@ -66,7 +74,11 @@ index 0000000..a022dc7
 +independently animated objects is unavailable. History resets after a cut,
 +a gap or a resize. First use can stall during initial model upload. Missing
 +components or failed calls leave the existing lighting path intact. Resources
-+are cached for reactivation and released at process exit.
++are cached for reactivation and released at process exit. When Effekseer
++and NR are both built in, each backend runs its own cleanup after the GPU
++is idle. The existing post and ray-query conditions apply independently
++of NR. Only frames with successful split NR output use its split for
++depth-of-field sampling.
 +
 +The render snapshot adds slots 30 (0 off / 1 on / 2 split), 31 (intensity),
 +32 (local structure), 33 (tone) and 34 (skin). No change to the native ABI.
@@ -107,7 +119,7 @@ index 5c21875..c1099c8 100644
  // transition to a colour-only post pass also closes the opaque scene.
  // Target switches sharing depth and attachment feedback are continuations.
 diff --git a/runtime/nvn/vulkan/device.c b/runtime/nvn/vulkan/device.c
-index d64cc5b..511a450 100644
+index d64cc5b..e3f1b61 100644
 --- a/runtime/nvn/vulkan/device.c
 +++ b/runtime/nvn/vulkan/device.c
 @@ -319,7 +319,7 @@ static void create_device(void) {
@@ -171,29 +183,43 @@ index d64cc5b..511a450 100644
      VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
      vk_steps_init(vk_compat("MHGU_GPU_STEPS"));
  
-@@ -1601,7 +1627,7 @@ static void exit_handler(void) {
+@@ -1598,11 +1624,14 @@ static void exit_handler(void) {
+     if (g_vk.dev) {
+         vk_fg_flush();
+         if (vk_fg_idle()) {  // (else the pacer owns the queue)
++            if (vkDeviceWaitIdle(g_vk.dev) == VK_SUCCESS && !vk_held) {
  #ifdef MHGU_SCENE_EFFECTS
-             if (vkDeviceWaitIdle(g_vk.dev) == VK_SUCCESS && !vk_held) scene_effects_idle();
- #else
+-            if (vkDeviceWaitIdle(g_vk.dev) == VK_SUCCESS && !vk_held) scene_effects_idle();
+-#else
 -            vkDeviceWaitIdle(g_vk.dev);
-+            if (vkDeviceWaitIdle(g_vk.dev) == VK_SUCCESS && !vk_held) vk_scene_nr_idle();
++                scene_effects_idle();
  #endif
++#ifdef MHGU_SCENE_NR_033
++                vk_scene_nr_idle();
++#endif
++            }
          }
          pipeline_cache_save();
+     }
 diff --git a/runtime/nvn/vulkan/exec.c b/runtime/nvn/vulkan/exec.c
-index 6bba6c3..8033d42 100644
+index 6bba6c3..78649f5 100644
 --- a/runtime/nvn/vulkan/exec.c
 +++ b/runtime/nvn/vulkan/exec.c
-@@ -1838,7 +1838,7 @@ static VkImageView scene_color_view, scene_depth_view;
+@@ -1838,7 +1838,12 @@ static VkImageView scene_color_view, scene_depth_view;
  static VkImage scene_color_image;
  static SceneFilterPasses filter_passes;
  static ScenePass *filter_pass;
 -static bool scene_resolving;
 +static bool scene_resolving, scene_opaque_end;
++static bool scene_filter_trace_enabled(void) {
++    static int enabled = -1;
++    if (enabled < 0) enabled = !!getenv("MHGU_SCENE_FILTER_TRACE");
++    return enabled;
++}
  static VkPipelineLayout pc_layout(void);
  // (MSAA) colour target 0 is a picture 3D models are drawn into (ms_expand). Its picture is copied into the samples
  // only for what tests depth (the models, and the depth clears before them): the menu's 2D draws around them stay
-@@ -1920,15 +1920,17 @@ void vk_end_pass(void) {
+@@ -1920,15 +1925,15 @@ void vk_end_pass(void) {
          ss_forget();
      }
      bool post = st.rt_dirty && st.rt.ncolor == 1 && st.rt.color[0] && !st.rt.depth && !st.ds[0];
@@ -203,10 +229,11 @@ index 6bba6c3..8033d42 100644
 +        if (scene_opaque_end) filter_pass->closed = true;
          gp_mark("  before scene filter");
          if (scene_filter_draw(pass_color[0], scene_color_image, scene_color_view, scene_depth_view, pass_w, pass_h)) {
-             static int trace_filter = -1;
-             if (trace_filter < 0) trace_filter = !!getenv("MHGU_SCENE_FILTER_TRACE");
-             if (trace_filter)
+-            static int trace_filter = -1;
+-            if (trace_filter < 0) trace_filter = !!getenv("MHGU_SCENE_FILTER_TRACE");
+-            if (trace_filter)
 -                LOG("[scene-trace] applied f=%llu pair=%u writes=%u opaque=%d\n",
++            if (scene_filter_trace_enabled())
 +                LOG("[scene-trace] applied f=%llu pair=%u writes=%u opaque=%d early=%d\n",
                      (unsigned long long)g_present_count, (unsigned)(filter_pass-filter_passes.pair),
 -                    filter_pass->writes, !filter_pass->translucent);
@@ -214,7 +241,7 @@ index 6bba6c3..8033d42 100644
              gp_mark("  Runtime Mod scene filter");
              ss_forget();
          }
-@@ -5439,6 +5441,22 @@ static void draw(CmdRec *r, bool indexed) {
+@@ -5439,6 +5444,26 @@ static void draw(CmdRec *r, bool indexed) {
          last_prog = st.program;
      }
      if (st.rt_dirty) vk_end_pass();  // (MSAA: the ending pass marks its targets for resolving before they are read)
@@ -225,13 +252,17 @@ index 6bba6c3..8033d42 100644
 +    if (st.ds[0] && !st.ds[1] && (st.color_state[0] & 1) && st.rt.ncolor == 1 &&
 +        st.rt.depth && st.rt.color[0] && (pr->fi->out_mask & 7) == 7 && rm_scene_filter() &&
 +        rm_scene_filter()->opaque && !rt_kind(st.rt.color[0]->format) &&
-+        (compare_fn(st.ds[2]) == VK_COMPARE_OP_LESS || compare_fn(st.ds[2]) == VK_COMPARE_OP_LESS_OR_EQUAL)) {
++        (compare_fn(st.ds[2]) == VK_COMPARE_OP_LESS || compare_fn(st.ds[2]) == VK_COMPARE_OP_LESS_OR_EQUAL) &&
++        rm_render_scene_enabled()) {
 +        if (!in_pass) begin_pass();
 +        if (in_pass && scene_filter_boundary(filter_pass, st.channel_mask, st.ds[1], st.color_state[0] & 1)) {
 +            scene_opaque_end = true;
 +            vk_end_pass();
 +            scene_opaque_end = false;
 +            snapshots_invalidate(st.rt.color[0]);
++            if (scene_filter_trace_enabled())
++                LOG("[scene-trace] opaque split f=%llu pair=%u (colour snapshot invalidated)\n",
++                    (unsigned long long)g_present_count, (unsigned)(filter_pass-filter_passes.pair));
 +        }
 +    }
      // Draw setup may interrupt the pass to copy a sampled attachment.
@@ -290,70 +321,47 @@ index e2452dc..e074978 100644
  } RmSceneFilter;
  const RmSceneFilter *rm_scene_filter(void);
 diff --git a/runtime/nvn/vulkan/scene_filter.h b/runtime/nvn/vulkan/scene_filter.h
-index bc6eac5..2a8bccf 100644
+index bc6eac5..1099d28 100644
 --- a/runtime/nvn/vulkan/scene_filter.h
 +++ b/runtime/nvn/vulkan/scene_filter.h
-@@ -191,6 +191,12 @@ static void scene_filter_copy(VkImage image, uint32_t w, uint32_t h) {
+@@ -191,6 +191,10 @@ static void scene_filter_copy(VkImage image, uint32_t w, uint32_t h) {
      vk_full_barrier(cb);
  }
  
 +#ifdef MHGU_SCENE_NR_033
 +#include "scene_nr.h"
-+#else
-+void vk_scene_nr_idle(void) {}
 +#endif
 +
  static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, VkImageView depth, uint32_t w, uint32_t h) {
      static uint64_t last = UINT64_MAX;
      const RmSceneFilter *rule = rm_scene_filter();
-@@ -235,7 +241,10 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
-     if (sf.normal && !scene_filter_target_size(&sf.normals, half_format, (w+1)/2, (h+1)/2, false)) goto failed;
-     if (sf.read_color && !scene_filter_target_size(&sf.snapshot, fmt, w, h, true)) goto failed;
-     // The optional post stage reads a separate snapshot of the lit scene, never the HUD.
--    bool post = rule->post && image && settings[26] > 0 && settings[28] > 0 && !sf.post_failed[i];
-+    bool light_mod = !strcmp(rule->owner, "diffuse-gi");
-+    bool display = settings[4] == 0 || settings[4] == 3;
-+    bool post = rule->post && image && settings[26] > 0 && settings[28] > 0 && !sf.post_failed[i] &&
-+                (!light_mod || display);
-     if (post && !sf.post[i]) {
-         VkFormatProperties props;
-         vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &props);
-@@ -249,7 +258,8 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
-     }
-     // The ordinary pipeline stays usable after any optional RT initialization failure.
-     bool requested = args.values[7] > 0.5f && strstr(rule->half, "RELINK_RAY_QUERY");
--    bool rt = requested;
-+    // Normals and SSR diagnostics are independent of the acceleration structure.
-+    bool rt = requested && !(light_mod && (settings[4] == 4 || settings[4] == 5));
-     if (rt && !srq.tried) {
-         srq.tried = true;
-         if (g_vk.ray_query && scene_query_init())
-@@ -279,10 +289,19 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
+@@ -279,10 +283,20 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
      if (sf.read_color) scene_filter_copy(image, w, h);
      if (sf.normal) args.values[8] = settings[24];
      scene_filter_pass(rp, sf.mix[i], half->view, depth, color, w, h, &args);
++    bool nr_split = false;
 +#ifdef MHGU_SCENE_NR_033
 +    // NR receives scene RGB and depth, never the overlay. Focus blur follows reconstruction.
 +    if (sf.read_color && settings[30] > 0 && settings[31] > 0 && settings[4] == 0 &&
-+        light_mod && settings[25] == 0 && settings[22] == 0)
-+        scene_nr_draw(image, color, depth, w, h, &cam, settings, rp, i, &args);
++        settings[25] == 0 && settings[22] == 0 && !strcmp(rule->owner, "diffuse-gi")) {
++        bool drawn = scene_nr_draw(image, color, depth, w, h, &cam, settings, rp, i, &args);
++        nr_split = drawn && settings[30] == 2;
++    }
 +#endif
      if (post) {
          SceneConstants final = args;
          memcpy(final.values, settings + 26, 4 * sizeof(float));
          final.values[8] = cam.target_distance;
-+        if (light_mod && settings[30] == 2 && settings[31] > 0 && settings[4] == 0 &&
-+            settings[25] == 0 && settings[22] == 0 && rm_scene_nr_status() == 1)
-+            final.sun[3] = 2; // keep depth-of-field taps on the correct side
++        if (nr_split) final.sun[3] = 2;  // keep depth-of-field taps on the correct side
          scene_filter_copy(image, w, h);
          scene_filter_pass(rp, sf.post[i], sf.snapshot.view, depth, color, w, h, &final);
      }
 diff --git a/runtime/nvn/vulkan/scene_nr.h b/runtime/nvn/vulkan/scene_nr.h
 new file mode 100644
-index 0000000..cc2d228
+index 0000000..dcb4778
 --- /dev/null
 +++ b/runtime/nvn/vulkan/scene_nr.h
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,312 @@
 +// Optional Win64 add-on for Light Reconstruction. The driver and the two
 +// user-supplied 033 7.0.8 runtime files are NOT part of Relink.
 +#pragma once
@@ -592,13 +600,13 @@ index 0000000..cc2d228
 +    vk_full_barrier(cb);
 +}
 +
-+static void scene_nr_draw(VkImage image, VkImageView color, VkImageView depth, unsigned w, unsigned h,
++static bool scene_nr_draw(VkImage image, VkImageView color, VkImageView depth, unsigned w, unsigned h,
 +                          const CamRecord *cam, const float *s, VkRenderPass rp, unsigned index,
 +                          const SceneConstants *args) {
-+    if (nr.failed || !image || !w || !h) return;
++    if (nr.failed || !image || !w || !h) return false;
 +    if (sf.snapshot.format != VK_FORMAT_R8G8B8A8_UNORM) {
 +        rm_scene_nr_report(-4);
-+        return;
++        return false;
 +    }
 +    if (!nr.ready) {
 +        if (!nr_open() || !nr_pipelines()) goto failed;
@@ -612,7 +620,7 @@ index 0000000..cc2d228
 +        if (!nr.mix[index]) goto failed;
 +    }
 +    if (nr.feature && (nr.w != w || nr.h != h)) {
-+        if (nr.submitted > vk_completed_seq()) { rm_scene_nr_report(0); return; }
++        if (nr.submitted > vk_completed_seq()) { rm_scene_nr_report(0); return false; }
 +        nr.release(nr.feature);
 +        nr.feature = NULL;
 +        nr.active = false;
@@ -659,11 +667,12 @@ index 0000000..cc2d228
 +    nr.active = true;
 +    nr.previous = *cam;
 +    nr.last = g_present_count;
-+    return;
++    return true;
 +failed:
 +    if (rm_scene_nr_status() >= 0 || rm_scene_nr_status() == -4) rm_scene_nr_report(-3);
 +    nr.failed = true;
 +    LOG("[scene-nr] unavailable; keeping original lighting\n");
++    return false;
 +}
 diff --git a/runtime/nvn/vulkan/vk.h b/runtime/nvn/vulkan/vk.h
 index af80a0f..194c9ff 100644
@@ -686,19 +695,46 @@ index af80a0f..194c9ff 100644
  
  // ---- step markers: which step the GPU was in when the device was lost (gpusteps.c; on in compatibility mode)
 diff --git a/runtime/runtime_mod.c b/runtime/runtime_mod.c
-index 563a2e5..9e02263 100644
+index 563a2e5..b7b2972 100644
 --- a/runtime/runtime_mod.c
 +++ b/runtime/runtime_mod.c
-@@ -9490,6 +9490,9 @@ static RmSetting *scene_switch, *scene_param[RM_SCENE_PARAMS];
+@@ -9489,7 +9489,10 @@ static RmMod *filter_owner;
+ static RmSetting *scene_switch, *scene_param[RM_SCENE_PARAMS];
  static pthread_mutex_t scene_config_lock = PTHREAD_MUTEX_INITIALIZER;
  static float scene_values[RM_SCENE_PARAMS];
- static int filter_enabled;
+-static int filter_enabled;
++static atomic_bool filter_enabled;
 +static atomic_int nr_status;
 +int rm_scene_nr_status(void) { return atomic_load(&nr_status); }
 +void rm_scene_nr_report(int status) { atomic_store(&nr_status, status); }
  
  static void publish_scene_options(void) {
      int on = !mod_skip(filter_owner) && (!scene_switch || scene_switch->bval);
+@@ -9504,8 +9507,8 @@ static void publish_scene_options(void) {
+         if (!__builtin_isfinite(values[i])) values[i] = 0;
+     }
+     pthread_mutex_lock(&scene_config_lock);
+-    filter_enabled = on;
+     memcpy(scene_values, values, sizeof scene_values);
++    atomic_store_explicit(&filter_enabled, on, memory_order_relaxed);
+     pthread_mutex_unlock(&scene_config_lock);
+ }
+ 
+@@ -9527,9 +9530,13 @@ void rm_render_watch_scene(const char *id) {
+     publish_scene_options();
+ }
+ 
++bool rm_render_scene_enabled(void) {
++    return atomic_load_explicit(&filter_enabled, memory_order_relaxed);
++}
++
+ int rm_render_scene_options(float out[RM_SCENE_PARAMS]) {
+     pthread_mutex_lock(&scene_config_lock);
+-    int on = filter_enabled;
++    int on = rm_render_scene_enabled();
+     memcpy(out, scene_values, sizeof scene_values);
+     pthread_mutex_unlock(&scene_config_lock);
+     return on;
 diff --git a/runtime/runtime_mod_lua.c b/runtime/runtime_mod_lua.c
 index 6be0b0d..2288a21 100644
 --- a/runtime/runtime_mod_lua.c
@@ -730,10 +766,18 @@ index 6be0b0d..2288a21 100644
          {"setting_int", l_setting_int},
          {"setting_choice", l_setting_choice},
 diff --git a/runtime/runtime_render_hooks.h b/runtime/runtime_render_hooks.h
-index afb6be1..23a852a 100644
+index afb6be1..adc6ae6 100644
 --- a/runtime/runtime_render_hooks.h
 +++ b/runtime/runtime_render_hooks.h
-@@ -14,7 +14,9 @@ void rm_render_nvn_args_bridge(void *cpu, const char *sig, void *out);
+@@ -1,6 +1,7 @@
+ // Internal bridge between the renderer (runtime/nvn/vulkan/exec.c) and Runtime Mods' shader/render interface
+ // (runtime/mod_native_render.h, implemented in runtime_mod.c). Not a public mod API.
+ #pragma once
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ #ifdef __cplusplus
+@@ -14,8 +15,11 @@ void rm_render_nvn_args_bridge(void *cpu, const char *sig, void *out);
  
  // Game thread selects the owner after load. Renderer reads a value snapshot.
  void rm_render_watch_scene(const char *id);
@@ -742,8 +786,10 @@ index afb6be1..23a852a 100644
 +int rm_scene_nr_status(void);
 +void rm_scene_nr_report(int status);
  int rm_render_scene_options(float out[RM_SCENE_PARAMS]);
++bool rm_render_scene_enabled(void);  // cheap switch check before splitting a Vulkan pass
  
  // HLE route access bound from runtime/main.c (dispatch.c is not linked in headless runtime-mod tests, so no direct
+ // references to hle_* live in runtime_mod.c). Wrappers use an opaque CPU pointer; HostFn's Cpu* ABI is identical.
 diff --git a/tests/mod-shaders/first/shaders/scene.half.glsl b/tests/mod-shaders/first/shaders/scene.half.glsl
 index 68d0e27..cca6c2d 100644
 --- a/tests/mod-shaders/first/shaders/scene.half.glsl
@@ -764,10 +810,10 @@ index d7b91d6..2e5486b 100644
      assert(rm_shader_enabled());
      const RmShader *edit = rm_shader_find(STAGE_FRAGMENT, id);
 diff --git a/tests/test_runtime_mod.c b/tests/test_runtime_mod.c
-index ea78af5..04ae72d 100644
+index ea78af5..72e4e41 100644
 --- a/tests/test_runtime_mod.c
 +++ b/tests/test_runtime_mod.c
-@@ -1849,6 +1849,8 @@ static void test_scene_filter_settings(void) {
+@@ -1849,15 +1849,21 @@ static void test_scene_filter_settings(void) {
          "rm.setting_float{id='scene_27',default=600,min=50,max=10000,step=10}\n"
          "rm.setting_float{id='scene_28',default=1,min=0,max=2,step=0.05}\n"
          "rm.setting_float{id='scene_29',default=0.25,min=0.05,max=0.8,step=0.025}\n"
@@ -776,7 +822,11 @@ index ea78af5..04ae72d 100644
          "rm.setting_action{id='restore',fn=function() rm.reset_settings() end}\n");
      start(ids, 2);
      float p[RM_SCENE_PARAMS];
-@@ -1858,6 +1860,9 @@ static void test_scene_filter_settings(void) {
+     rm_render_watch_scene("absent");
+-    CHECK(!rm_render_scene_options(p));
++    CHECK(!rm_render_scene_options(p) && !rm_render_scene_enabled());
+     rm_render_watch_scene(ids[0]);
++    CHECK(rm_render_scene_enabled());
      CHECK(rm_render_scene_options(p) && p[0] == 1.25f && p[1] == 0 && p[7] == 1);
      CHECK(p[20] == 0.75f && p[21] == -45.f);
      CHECK(p[26] == 0 && p[27] == 600 && p[28] == 1 && p[29] == 0.25f);
@@ -786,7 +836,7 @@ index ea78af5..04ae72d 100644
      rm_ui_set_float("rm.filter-controls.scene_23", 0.5);
      rm_ui_set_float("rm.filter-controls.scene_24", 1.5);
      rm_ui_adjust("rm.filter-controls.scene_25", 1);
-@@ -1874,6 +1879,10 @@ static void test_scene_filter_settings(void) {
+@@ -1874,10 +1880,20 @@ static void test_scene_filter_settings(void) {
      runtime_mods_frame(.016f);
      CHECK(rm_render_scene_options(p) && p[0] == 2.5f && p[7] == 0 && p[15] == 0 && p[21] == 35.f && p[22] == 1);
      CHECK(p[23] == 0.5f && p[24] == 1.5f && p[25] == 1);
@@ -797,7 +847,18 @@ index ea78af5..04ae72d 100644
      CHECK(p[26] == 2 && p[27] == 2000 && p[28] == 0.5f && p[29] == 0.125f);
      rm_ui_adjust("rm.filter-controls.scene_enabled", -1);
      runtime_mods_frame(.016f);
-@@ -4387,13 +4396,23 @@ static void test_native_scene(void) {
+-    CHECK(!rm_render_scene_options(p));
++    CHECK(!rm_render_scene_options(p) && !rm_render_scene_enabled());
++    rm_ui_adjust("rm.filter-controls.scene_enabled", 1);
++    runtime_mods_frame(.016f);
++    CHECK(rm_render_scene_options(p) && rm_render_scene_enabled());
++    rm_ui_adjust("rm.filter-controls.scene_enabled", -1);
++    runtime_mods_frame(.016f);
++    CHECK(!rm_render_scene_enabled());
+     CHECK(rm_ui_save() == 0 && !rm_ui_dirty());
+     rm_ui_activate("rm.filter-controls.restore");
+     CHECK(rm_ui_dirty());
+@@ -4387,13 +4403,23 @@ static void test_native_scene(void) {
      CHECK(!scene_filter_ready(world, false, false));  // mask target using the same depth
      CHECK(!scene_filter_ready(world, true, true));    // attachment feedback
      CHECK(scene_filter_ready(world, false, true));    // Hub without translucent draws

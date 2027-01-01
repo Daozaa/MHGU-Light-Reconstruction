@@ -86,4 +86,4 @@ rm.setting_bool { id='scene_25', label='GI 左右对比', default=false,
     help='合成模式下左侧关 GI，右侧开 GI。两侧使用相同的主光、AO、反射与雾效。优先于 RTX 左右对比。' }
 rm.setting_bool { id='scene_22', label='RTX 左右对比', default=false,
     help='请先开启 RTX 并选择合成。左侧为常规光照，右侧为 RTX，同帧对比。' }
-rm.log('info', 'Light Reconstruction 0.7.0 controls ready. Vulkan / MSAA off.')
+rm.log('info', 'Light Reconstruction 0.7.1 controls ready. Vulkan / MSAA off.')
