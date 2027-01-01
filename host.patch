@@ -1,343 +1,823 @@
+diff --git a/Makefile b/Makefile
+index a14c6e6..aee9809 100644
+--- a/Makefile
++++ b/Makefile
+@@ -898,6 +898,16 @@ test-gu-content: tests/test_gu_content.c $(O)/rt/gu_content.o $(O)/test-interp.o
+ 	$(O)/test-gu-content$(if $(filter windows,$(PLATFORM)),.exe) invalid
+ 	$(O)/test-gu-content$(if $(filter windows,$(PLATFORM)),.exe) full
+ 
++# Experimental 033 Vulkan backend, opt in at build time on Windows only.
++SCENE_NR_ENABLED := $(if $(and $(filter windows,$(PLATFORM)),$(filter 033,$(SCENE_NR))),1,0)
++ifeq ($(SCENE_NR_ENABLED),1)
++RTFLAGS += -DMHGU_SCENE_NR_033
++endif
++$(O)/scene_nr.id: FORCE
++	@mkdir -p $(O); [ "$$(cat $@ 2>/dev/null)" = '$(SCENE_NR_ENABLED)' ] || echo '$(SCENE_NR_ENABLED)' > $@
++$(O)/rt/nvn/vulkan/exec.o $(O)/rt/nvn/vulkan/device.o $(O)/rt/runtime_mod_lua.o: $(O)/scene_nr.id
++$(O)/rt/nvn/vulkan/exec.o: runtime/nvn/vulkan/scene_nr.h
++
+ $(O)/rt/%.o: runtime/%.c $(RT_HDRS)
+ 	@mkdir -p $(dir $@)
+ 	$(CC) $(RTFLAGS) -c $< -o $@
 diff --git a/docs/RUNTIME-MOD-SHADERS.md b/docs/RUNTIME-MOD-SHADERS.md
-index 43c9c0b..da41c25 100644
+index da41c25..8308707 100644
 --- a/docs/RUNTIME-MOD-SHADERS.md
 +++ b/docs/RUNTIME-MOD-SHADERS.md
-@@ -49,6 +49,7 @@ Incomplete pairs do not override another mod. This is a separate filter slot and
- | normal (optional) | Scene color | Full resolution | Separate half-size RGBA16F target |
- | half | Scene color | Full resolution | Half width and height, rounded up, RGBA16F |
- | mix | Half output | Full resolution | Full resolution RGB, premultiplied blending over original color |
-+| post (optional) | Snapshot after mix | Full resolution | Full resolution RGB, premultiplied blending over lit color |
- 
- An optional `shaders/scene.normal.glsl` beside the pair runs first. Like the half pass, it
- receives coordinates in the half-size image. Both half and mix can read its output via
-@@ -62,9 +63,18 @@ the original scene at set 0 binding 2. This adds one GPU image copy for a base-l
- Do not declare the sampler yourself. Return alpha 1 for replacement RGB, or 0 with zero RGB to leave
- a pixel untouched. Both paths preserve the game's alpha.
- 
--All samplers are nearest-filtered `sampler2D`. Coordinates are integer texels of the destination image.
-+An optional `shaders/scene.post.glsl` runs on the lit scene before game post-processing and UI.
-+It reuses the snapshot allocation with another image copy and reads it as `inputImage` at binding 0.
-+It has no `sceneColor` binding. Use `sceneDepth` at binding 1 for the original scene depth.
-+In post only, `scene.p` contains `scene_26` through `scene_29` (mode, distance, strength, range)
-+and `scene.r.x` contains the main camera's eye-to-target distance in world units. Validate that
-+distance for cameras using a unit direction. The post stage is skipped unless mode and strength
-+are positive. Failure to set up this stage leaves mix intact.
+@@ -163,3 +163,14 @@ Use the `gpuprof` control command for GPU measurements. Restart after changing s
+   同场叠加 Lua `rm.shader_patch(1, 0x7af34100, ...)` 时三者的 `applied` / `mod script patch` 日志均出现、无 shader 错误。
+   证据：`evidence/p2/run195-pr45-merge.txt`、`run195-pr45-after.png`、`run195-pr45-replace.png`、`run195-pr45-merge.log.txt`。
+ - 注意：pass 012 是最终合成着色器，因此修改它也会影响 HUD/菜单颜色（截图中 HUD 同样变色）；这是所选 shader 的作用域。其他 pass 的 shader 请按 `dump` 的 `shader-id` 选择。
 +
-+All samplers are nearest-filtered `sampler2D` except the post stage's linearly filtered `inputImage`.
-+Coordinates are integer texels of the destination image.
- Use `textureSize` and clamp texel reads, including the final row and column on odd dimensions.
--The mix result gives `result.rgb + destination.rgb * (1 - result.a)`. Destination alpha is preserved.
-+The mix and post results use `result.rgb + destination.rgb * (1 - result.a)`. Destination alpha is preserved.
- Write all pixels. Do not use discard, additional descriptors or custom input/output blocks.
++## Opaque scene boundary (Vulkan)
++
++Put "#define RELINK_FILTER_OPAQUE 1" on the first line of scene.half.glsl
++to run the whole filter before the first depth-tested RGB blend without
++depth writes, after at least 16 opaque draws on the same attachments.
++The game then blends water and particles over the lit scene. Without the
++marker, the existing late pass is unchanged. The normal end-of-scene
++fallback handles views with no translucent draws. Depth-writing materials
++are still part of the opaque input. This is a draw-order heuristic.
++Older hosts compile the shaders and ignore the marker.
+diff --git a/docs/SCENE-NR-033.md b/docs/SCENE-NR-033.md
+new file mode 100644
+index 0000000..a022dc7
+--- /dev/null
++++ b/docs/SCENE-NR-033.md
+@@ -0,0 +1,29 @@
++# Experimental Win64 scene neural rendering
++
++This developer build option is off by default. Build on MSYS2 UCRT64 with
++"make SDL3=system SCENE_NR=033 build/mhguxx-relink.exe". Use a scene filter
++owned by diffuse-gi with sceneColor enabled. The Windows build registers
++rm.scene_nr_status() for Lua. Activation still requires a positive mode and
++strength, normal composite view and no other split comparison.
++
++Tested on a GeForce RTX 5070 Ti Laptop with driver 617.42, GU 1.4.0, SDR
++RGBA8 and MSAA off. The 033 7.0.8 Vulkan bridge and the matching Blackwell
++DLSSNR runtime are user-supplied and excluded from this repository. Their
++fixed location is LightReconstruction/NR under the executable directory.
++Only use trusted components you are authorized to use. The two SHA-256
++checks select one tested ABI, and do not establish publisher identity.
++No installer, system Vulkan layer, frame generator or SDK is required.
++
++The bridge receives a display-range image, standard (non-reversed) depth
++and camera-only previous-minus-current motion at native resolution. It
++returns a full-resolution lighting delta before focus blur. Motion from
++independently animated objects is unavailable. History resets after a cut,
++a gap or a resize. First use can stall during initial model upload. Missing
++components or failed calls leave the existing lighting path intact. Resources
++are cached for reactivation and released at process exit.
++
++The render snapshot adds slots 30 (0 off / 1 on / 2 split), 31 (intensity),
++32 (local structure), 33 (tone) and 34 (skin). No change to the native ABI.
++Status is 0 before evaluation, 1 for a successful evaluation, -1 for missing
++components, -2 for unsupported device, -3 for runtime failure and -4 for
++unsupported colour. Check the requested controls as well as the last status.
+diff --git a/runtime/nvn/scene_pass.h b/runtime/nvn/scene_pass.h
+index 5c21875..c1099c8 100644
+--- a/runtime/nvn/scene_pass.h
++++ b/runtime/nvn/scene_pass.h
+@@ -9,7 +9,7 @@ typedef struct {
+     uint64_t frame;
+     uintptr_t color, depth;
+     unsigned writes;
+-    bool translucent;
++    bool translucent, closed;
+ } ScenePass;
  
- The host supplies `scene.projection` (inverse horizontal and vertical focal lengths from the main projection,
-@@ -119,7 +129,7 @@ before the game's post-processing and HUD. It skips multisampled or incompatible
- A transition to a colour-only post target also finishes a qualifying opaque scene without translucent
- draws. This handles the Hub when no transparent geometry is visible. Set `MHGU_SCENE_FILTER_TRACE=1`
- to log the applied frame number and whether the opaque-only path ran.
--Shader compilation or allocation failure disables the filter for this run. Check `[shader-mod]` in the log.
-+Failure to compile or allocate a required stage disables the filter for this run. Check `[shader-mod]` in the log.
- Use the `gpuprof` control command for GPU measurements. Restart after changing shader files.
+ static inline void scene_pass_begin(ScenePass *s, uint64_t frame, uintptr_t color, uintptr_t depth, bool eligible) {
+@@ -24,6 +24,7 @@ static inline void scene_pass_begin(ScenePass *s, uint64_t frame, uintptr_t colo
  
- ## Loading and recovery
-diff --git a/runtime/camera_jitter.h b/runtime/camera_jitter.h
-index 1e7a481..8f5fa9b 100644
---- a/runtime/camera_jitter.h
-+++ b/runtime/camera_jitter.h
-@@ -13,6 +13,7 @@ typedef struct {
-     float gpu8, gpu9;          // the projection's m[8], m[9] as written (jitter in): found again in the GPU's data
-     float near, far, fovy;     // clip planes (world units), vertical field of view (radians)
-     uint32_t cam;              // the camera object (guest address)
-+    float target_distance;     // distance from eye to the camera's look-at point in world units
- } CamRecord;
+ static inline void scene_pass_clear(ScenePass *s) {
+     s->writes = 0;
++    s->closed = false;
+     s->translucent = false;
+ }
  
- void camjit_init(void);  // hooks (only with [Upscaler] FSR = On)
-diff --git a/runtime/hle/camera_jitter.c b/runtime/hle/camera_jitter.c
-index 6d432e3..adbd64c 100644
---- a/runtime/hle/camera_jitter.c
-+++ b/runtime/hle/camera_jitter.c
-@@ -43,6 +43,8 @@
- #define CAM_FAR       0x30u
- #define CAM_NEAR      0x34u
- #define CAM_ASPECT    0x38u
-+#define CAM_EYE       0x40u
-+#define CAM_TARGET    0x60u
- #define RING          64u
+@@ -37,6 +38,11 @@ static inline bool scene_pass_ready(const ScenePass *s) {
+     return s->color && s->translucent && s->writes >= 16;
+ }
  
- static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-@@ -163,6 +165,10 @@ static void projection_at(Cpu *c, uint32_t fn) {
-     memcpy(r->proj, m, 64);
-     r->jitter[0] = jx, r->jitter[1] = jy;
-     r->far = LDF(cam + CAM_FAR), r->near = LDF(cam + CAM_NEAR);
-+    float dx = LDF(cam + CAM_TARGET) - LDF(cam + CAM_EYE);
-+    float dy = LDF(cam + CAM_TARGET + 4) - LDF(cam + CAM_EYE + 4);
-+    float dz = LDF(cam + CAM_TARGET + 8) - LDF(cam + CAM_EYE + 8);
-+    r->target_distance = sqrtf(dx*dx + dy*dy + dz*dz);
-     r->fovy = m[5] > 0 ? 2.0f * atanf(1.0f / m[5]) : 1.0f;
-     r->cam = cam;
-     uint64_t seq = g_seq;
++// Decide before issuing a blend. The separate geometry queue keeps its late boundary.
++static inline bool scene_filter_boundary(const ScenePass *s, unsigned channels, bool write_depth, bool blend) {
++    return s && !s->closed && s->color && s->writes >= 16 && (channels & 7) == 7 && !write_depth && blend;
++}
++
+ // In Bherna's Hub all translucent geometry can leave the frustum. The
+ // transition to a colour-only post pass also closes the opaque scene.
+ // Target switches sharing depth and attachment feedback are continuations.
+diff --git a/runtime/nvn/vulkan/device.c b/runtime/nvn/vulkan/device.c
+index d64cc5b..511a450 100644
+--- a/runtime/nvn/vulkan/device.c
++++ b/runtime/nvn/vulkan/device.c
+@@ -319,7 +319,7 @@ static void create_device(void) {
+     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
+     VkExtensionProperties *ep = calloc(ne, sizeof *ep);
+     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
+-    const char *ext[20];
++    const char *ext[24];
+     uint32_t n_ext = 0;
+     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+     bool no_astc = vk_compat("MHGU_VK_NO_ASTC"), no_border = vk_compat("MHGU_VK_NO_CUSTOM_BORDER");
+@@ -365,6 +365,13 @@ static void create_device(void) {
+         has_ext(ep, ne, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+         has_ext(ep, ne, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+         has_ext(ep, ne, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
++#ifdef MHGU_SCENE_NR_033
++    const char *nr_ext[] = {"VK_NVX_binary_import", "VK_NVX_image_view_handle",
++                            "VK_KHR_push_descriptor", "VK_KHR_maintenance4"};
++    g_vk.scene_nr = !g_vk.api11 && g_vk.props.vendorID == 0x10de && !g_config.compat_mode;
++    for (unsigned i = 0; i < 4; i++)
++        g_vk.scene_nr &= has_ext(ep, ne, nr_ext[i]);
++#endif
+     free(ep);
+ 
+     // optional features: whatever the GPU has of what the backend can use
+@@ -524,9 +531,28 @@ static void create_device(void) {
+             .pNext = &rq, .accelerationStructure = VK_TRUE};
+         f.pNext = &accel;
+     }
++#ifdef MHGU_SCENE_NR_033
++    unsigned without_nr = n_ext;
++    g_vk.scene_nr &= f12_have.bufferDeviceAddress && h->shaderStorageImageExtendedFormats;
++    VkBool32 old_formats = b->shaderStorageImageExtendedFormats;
++    if (g_vk.scene_nr) {
++        for (unsigned i = 0; i < 4; i++) ext[n_ext++] = nr_ext[i];
++        f12.bufferDeviceAddress = VK_TRUE;
++        b->shaderStorageImageExtendedFormats = VK_TRUE;
++    }
++#endif
+     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
+                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
+     VkResult created = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev);
++#ifdef MHGU_SCENE_NR_033
++    if (created != VK_SUCCESS && g_vk.scene_nr) {
++        g_vk.scene_nr = false;
++        f12.bufferDeviceAddress = g_vk.ray_query;
++        b->shaderStorageImageExtendedFormats = old_formats;
++        di.enabledExtensionCount = without_nr;
++        created = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev);
++    }
++#endif
+     if (created != VK_SUCCESS && g_vk.ray_query) {
+         LOG("[vk] optional ray query device rejected (%d), retrying without it\n", (int)created);
+         f.pNext = rq.pNext;
+@@ -573,7 +599,7 @@ static void create_device(void) {
+ 
+     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
+                                  .vulkanApiVersion = g_vk.api11 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_2};
+-    if (g_vk.ray_query) ai.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
++    if (g_vk.ray_query || g_vk.scene_nr) ai.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
+     vk_steps_init(vk_compat("MHGU_GPU_STEPS"));
+ 
+@@ -1601,7 +1627,7 @@ static void exit_handler(void) {
+ #ifdef MHGU_SCENE_EFFECTS
+             if (vkDeviceWaitIdle(g_vk.dev) == VK_SUCCESS && !vk_held) scene_effects_idle();
+ #else
+-            vkDeviceWaitIdle(g_vk.dev);
++            if (vkDeviceWaitIdle(g_vk.dev) == VK_SUCCESS && !vk_held) vk_scene_nr_idle();
+ #endif
+         }
+         pipeline_cache_save();
+diff --git a/runtime/nvn/vulkan/exec.c b/runtime/nvn/vulkan/exec.c
+index 6bba6c3..8033d42 100644
+--- a/runtime/nvn/vulkan/exec.c
++++ b/runtime/nvn/vulkan/exec.c
+@@ -1838,7 +1838,7 @@ static VkImageView scene_color_view, scene_depth_view;
+ static VkImage scene_color_image;
+ static SceneFilterPasses filter_passes;
+ static ScenePass *filter_pass;
+-static bool scene_resolving;
++static bool scene_resolving, scene_opaque_end;
+ static VkPipelineLayout pc_layout(void);
+ // (MSAA) colour target 0 is a picture 3D models are drawn into (ms_expand). Its picture is copied into the samples
+ // only for what tests depth (the models, and the depth clears before them): the menu's 2D draws around them stay
+@@ -1920,15 +1920,17 @@ void vk_end_pass(void) {
+         ss_forget();
+     }
+     bool post = st.rt_dirty && st.rt.ncolor == 1 && st.rt.color[0] && !st.rt.depth && !st.ds[0];
+-    if (scene_filter_ready(filter_pass, scene_resolving, post)) {
++    if (scene_opaque_end || (filter_pass && !filter_pass->closed &&
++        scene_filter_ready(filter_pass, scene_resolving, post))) {
++        if (scene_opaque_end) filter_pass->closed = true;
+         gp_mark("  before scene filter");
+         if (scene_filter_draw(pass_color[0], scene_color_image, scene_color_view, scene_depth_view, pass_w, pass_h)) {
+             static int trace_filter = -1;
+             if (trace_filter < 0) trace_filter = !!getenv("MHGU_SCENE_FILTER_TRACE");
+             if (trace_filter)
+-                LOG("[scene-trace] applied f=%llu pair=%u writes=%u opaque=%d\n",
++                LOG("[scene-trace] applied f=%llu pair=%u writes=%u opaque=%d early=%d\n",
+                     (unsigned long long)g_present_count, (unsigned)(filter_pass-filter_passes.pair),
+-                    filter_pass->writes, !filter_pass->translucent);
++                    filter_pass->writes, !filter_pass->translucent && !scene_opaque_end, scene_opaque_end);
+             gp_mark("  Runtime Mod scene filter");
+             ss_forget();
+         }
+@@ -5439,6 +5441,22 @@ static void draw(CmdRec *r, bool indexed) {
+         last_prog = st.program;
+     }
+     if (st.rt_dirty) vk_end_pass();  // (MSAA: the ending pass marks its targets for resolving before they are read)
++    // Water/particles blend over opaque depth. Run opted-in depth effects
++    // before that colour is present, including when the blend starts a
++    // continuation pass or reads its own attachment. begin_pass below
++    // resumes with LOAD and invalidates all cached command buffer state.
++    if (st.ds[0] && !st.ds[1] && (st.color_state[0] & 1) && st.rt.ncolor == 1 &&
++        st.rt.depth && st.rt.color[0] && (pr->fi->out_mask & 7) == 7 && rm_scene_filter() &&
++        rm_scene_filter()->opaque && !rt_kind(st.rt.color[0]->format) &&
++        (compare_fn(st.ds[2]) == VK_COMPARE_OP_LESS || compare_fn(st.ds[2]) == VK_COMPARE_OP_LESS_OR_EQUAL)) {
++        if (!in_pass) begin_pass();
++        if (in_pass && scene_filter_boundary(filter_pass, st.channel_mask, st.ds[1], st.color_state[0] & 1)) {
++            scene_opaque_end = true;
++            vk_end_pass();
++            scene_opaque_end = false;
++            snapshots_invalidate(st.rt.color[0]);
++        }
++    }
+     // Draw setup may interrupt the pass to copy a sampled attachment.
+     // The next pass continues this very draw, without switching targets.
+     scene_resolving = true;
+diff --git a/runtime/nvn/vulkan/fsr.c b/runtime/nvn/vulkan/fsr.c
+index b89fc24..9a9cfcb 100644
+--- a/runtime/nvn/vulkan/fsr.c
++++ b/runtime/nvn/vulkan/fsr.c
+@@ -692,6 +692,19 @@ static void view_proj(const CamRecord *c, double *vp) {
+     mat_mul(v, p, vp);
+ }
+ 
++bool vk_scene_reprojection(const CamRecord *cur, const CamRecord *prev, float out[16]) {
++    double now[16], before[16], inv[16], x[16];
++    view_proj(cur, now);
++    view_proj(prev, before);
++    if (!mat_inv(now, inv)) return false;
++    mat_mul(inv, before, x);
++    for (unsigned i = 0; i < 16; ++i) {
++        out[i] = (float)x[i];
++        if (!isfinite(out[i])) return false;
++    }
++    return true;
++}
++
+ static void eye_of(const CamRecord *c, double *e) {  // eye = -t R^T (view rows 0-2 = R, row 3 = t)
+     const float *m = c->view;
+     for (int j = 0; j < 3; j++) e[j] = -(m[12] * m[j * 4] + m[13] * m[j * 4 + 1] + m[14] * m[j * 4 + 2]);
 diff --git a/runtime/nvn/vulkan/mod_shaders.c b/runtime/nvn/vulkan/mod_shaders.c
-index d9b8811..e979738 100644
+index e979738..6f1b394 100644
 --- a/runtime/nvn/vulkan/mod_shaders.c
 +++ b/runtime/nvn/vulkan/mod_shaders.c
-@@ -76,7 +76,9 @@ static void load_scene_filter(const char *id, const char *dir) {
-     free((void *)filter.half);
+@@ -77,8 +77,11 @@ static void load_scene_filter(const char *id, const char *dir) {
      free((void *)filter.mix);
      free((void *)filter.normal);
--    filter = (RmSceneFilter){owner, half, mix, read_source(dir, "scene.normal.glsl")};
-+    free((void *)filter.post);
-+    filter = (RmSceneFilter){owner, half, mix, read_source(dir, "scene.normal.glsl"),
-+                            read_source(dir, "scene.post.glsl")};
+     free((void *)filter.post);
++    static const char marker[] = "#define RELINK_FILTER_OPAQUE 1";
++    const size_t len = sizeof marker - 1;
++    bool early = !strncmp(half, marker, len) && (half[len] == '\r' || half[len] == '\n');
+     filter = (RmSceneFilter){owner, half, mix, read_source(dir, "scene.normal.glsl"),
+-                            read_source(dir, "scene.post.glsl")};
++                            read_source(dir, "scene.post.glsl"), early};
      rt_log("[shader-mod] %s registered scene filter\n", id);
  }
  
 diff --git a/runtime/nvn/vulkan/mod_shaders.h b/runtime/nvn/vulkan/mod_shaders.h
-index 998727b..e2452dc 100644
+index e2452dc..e074978 100644
 --- a/runtime/nvn/vulkan/mod_shaders.h
 +++ b/runtime/nvn/vulkan/mod_shaders.h
-@@ -17,6 +17,6 @@ char *rm_shader_wrap(const char *stock, const RmShader *edit);
- 
+@@ -18,5 +18,6 @@ char *rm_shader_wrap(const char *stock, const RmShader *edit);
  // A matched pair is owned by one mod for the life of the renderer.
  typedef struct {
--    const char *owner, *half, *mix, *normal;
-+    const char *owner, *half, *mix, *normal, *post;
+     const char *owner, *half, *mix, *normal, *post;
++    bool opaque;
  } RmSceneFilter;
  const RmSceneFilter *rm_scene_filter(void);
 diff --git a/runtime/nvn/vulkan/scene_filter.h b/runtime/nvn/vulkan/scene_filter.h
-index 1f7637b..bc6eac5 100644
+index bc6eac5..2a8bccf 100644
 --- a/runtime/nvn/vulkan/scene_filter.h
 +++ b/runtime/nvn/vulkan/scene_filter.h
-@@ -24,7 +24,8 @@ static struct {
-     bool failed;
-     VkDescriptorSetLayout ds;
-     VkPipelineLayout layout;
--    VkPipeline normal, half, mix[4];
-+    VkPipeline normal, half, mix[4], post[4];
-+    bool post_failed[4], post_active;
-     VkRenderPass half_rp, mix_rp[4];
-     SceneTarget normals, irradiance, snapshot;
-     bool read_color;
-@@ -33,6 +34,9 @@ static struct {
- #include "scene_ray_query.h"
- 
- static VkPipeline scene_filter_pipeline(VkRenderPass rp, const char *src, bool composite, bool rt) {
-+    const RmSceneFilter *rule = rm_scene_filter();
-+    bool post = src == rule->post;
-+    bool read_color = composite && !post && sf.read_color;
-     static const char version[] = "#version 450\n";
-     static const char query[] =
-         "#extension GL_EXT_ray_query : require\n"
-@@ -51,10 +55,11 @@ static VkPipeline scene_filter_pipeline(VkRenderPass rp, const char *src, bool c
-     size_t n = sizeof version + sizeof query + sizeof original + sizeof normal + sizeof prefix + strlen(src) + sizeof suffix;
-     char *glsl = malloc(n);
-     if (!glsl) return VK_NULL_HANDLE;
--    snprintf(glsl, n, "%s%s%s%s%s%s", rt ? "#version 460\n" : version, rt ? query : composite && sf.read_color ? original : "",
-+    snprintf(glsl, n, "%s%s%s%s%s%s", rt ? "#version 460\n" : version, rt ? query : read_color ? original : "",
-              sf.normal ? normal : "", prefix, src, suffix);
-     size_t words;
--    uint32_t *spv = vk_glsl_to_spirv(glsl, STAGE_FRAGMENT, composite ? "scene.mix" : src == rm_scene_filter()->normal ? "scene.normal" : "scene.half", &words);
-+    const char *name = post ? "scene.post" : composite ? "scene.mix" : src == rule->normal ? "scene.normal" : "scene.half";
-+    uint32_t *spv = vk_glsl_to_spirv(glsl, STAGE_FRAGMENT, name, &words);
-     free(glsl);
-     if (!spv) return VK_NULL_HANDLE;
-     VkBindingInfo b[5];
-@@ -63,7 +68,7 @@ static VkPipeline scene_filter_pipeline(VkRenderPass rp, const char *src, bool c
-     unsigned used = 0;
-     for (int i = 0; i < count; ++i) {
-         bool accel = rt && b[i].binding == 2 && b[i].type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
--        bool sampler = (b[i].binding <= (composite && sf.read_color ? 2u : 1u) ||
-+        bool sampler = (b[i].binding <= (read_color ? 2u : 1u) ||
-                         (sf.normal && b[i].binding == 3)) && b[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-         if (b[i].set || (!accel && !sampler) ||
-             (used & (1u << b[i].binding))) {
-@@ -140,7 +145,7 @@ static void scene_filter_pass(VkRenderPass rp, VkPipeline pipe, VkImageView in,
-     bool rt = pipe == srq.half;
-     VkPipelineLayout layout = rt ? srq.layout : sf.layout;
-     VkDescriptorSet set = vk_alloc_set(rt ? srq.ds : sf.ds);
--    VkDescriptorImageInfo images[] = {{vk_default_sampler(false), in, VK_IMAGE_LAYOUT_GENERAL},
-+    VkDescriptorImageInfo images[] = {{vk_default_sampler(in == sf.snapshot.view), in, VK_IMAGE_LAYOUT_GENERAL},
-                                       {vk_default_sampler(false), depth, VK_IMAGE_LAYOUT_GENERAL}};
-     VkWriteDescriptorSet wr[4];
-     unsigned count = 2;
-@@ -157,7 +162,7 @@ static void scene_filter_pass(VkRenderPass rp, VkPipeline pipe, VkImageView in,
-     if (original) wr[count++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-         .dstSet = set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-         .pImageInfo = &snapshot};
--    VkDescriptorImageInfo normal = {images[0].sampler, sf.normals.view, VK_IMAGE_LAYOUT_GENERAL};
-+    VkDescriptorImageInfo normal = {vk_default_sampler(false), sf.normals.view, VK_IMAGE_LAYOUT_GENERAL};
-     if (sf.normal && pipe != sf.normal) wr[count++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-         .dstSet = set, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-         .pImageInfo = &normal};
-@@ -176,6 +181,16 @@ static void scene_filter_pass(VkRenderPass rp, VkPipeline pipe, VkImageView in,
-     vkCmdEndRenderPass(cb);
+@@ -191,6 +191,12 @@ static void scene_filter_copy(VkImage image, uint32_t w, uint32_t h) {
+     vk_full_barrier(cb);
  }
  
-+// The same allocation can hold the original colour for mix, then the lit colour for post.
-+static void scene_filter_copy(VkImage image, uint32_t w, uint32_t h) {
-+    VkCommandBuffer cb = vk_cmd();
-+    VkImageCopy region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-+        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {w, h, 1}};
-+    vk_full_barrier(cb);
-+    vkCmdCopyImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, sf.snapshot.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-+    vk_full_barrier(cb);
-+}
++#ifdef MHGU_SCENE_NR_033
++#include "scene_nr.h"
++#else
++void vk_scene_nr_idle(void) {}
++#endif
 +
  static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, VkImageView depth, uint32_t w, uint32_t h) {
      static uint64_t last = UINT64_MAX;
      const RmSceneFilter *rule = rm_scene_filter();
-@@ -219,6 +234,19 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
-     if (!scene_filter_target_size(&sf.irradiance, half_format, (w+1)/2, (h+1)/2, false)) goto failed;
+@@ -235,7 +241,10 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
      if (sf.normal && !scene_filter_target_size(&sf.normals, half_format, (w+1)/2, (h+1)/2, false)) goto failed;
      if (sf.read_color && !scene_filter_target_size(&sf.snapshot, fmt, w, h, true)) goto failed;
-+    // The optional post stage reads a separate snapshot of the lit scene, never the HUD.
-+    bool post = rule->post && image && settings[26] > 0 && settings[28] > 0 && !sf.post_failed[i];
-+    if (post && !sf.post[i]) {
-+        VkFormatProperties props;
-+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &props);
-+        if (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
-+            sf.post[i] = scene_filter_pipeline(rp, rule->post, true, false);
-+    }
-+    if (post && (!sf.post[i] || !scene_filter_target_size(&sf.snapshot, fmt, w, h, true))) {
-+        sf.post_failed[i] = true;
-+        post = false;
-+        LOG("[shader-mod] scene post unavailable, keeping lighting\n");
-+    }
+     // The optional post stage reads a separate snapshot of the lit scene, never the HUD.
+-    bool post = rule->post && image && settings[26] > 0 && settings[28] > 0 && !sf.post_failed[i];
++    bool light_mod = !strcmp(rule->owner, "diffuse-gi");
++    bool display = settings[4] == 0 || settings[4] == 3;
++    bool post = rule->post && image && settings[26] > 0 && settings[28] > 0 && !sf.post_failed[i] &&
++                (!light_mod || display);
+     if (post && !sf.post[i]) {
+         VkFormatProperties props;
+         vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &props);
+@@ -249,7 +258,8 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
+     }
      // The ordinary pipeline stays usable after any optional RT initialization failure.
      bool requested = args.values[7] > 0.5f && strstr(rule->half, "RELINK_RAY_QUERY");
-     bool rt = requested;
-@@ -248,25 +276,30 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
-         vk_full_barrier(vk_cmd());
-     }
-     scene_filter_pass(sf.half_rp, rt ? srq.half : sf.half, color, depth, half->view, half->w, half->h, &args);
--    if (sf.read_color) {
--        VkCommandBuffer cb = vk_cmd();
--        VkImageCopy region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
--            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {w, h, 1}};
--        vk_full_barrier(cb);
--        vkCmdCopyImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, sf.snapshot.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
--        vk_full_barrier(cb);
--    }
-+    if (sf.read_color) scene_filter_copy(image, w, h);
+-    bool rt = requested;
++    // Normals and SSR diagnostics are independent of the acceleration structure.
++    bool rt = requested && !(light_mod && (settings[4] == 4 || settings[4] == 5));
+     if (rt && !srq.tried) {
+         srq.tried = true;
+         if (g_vk.ray_query && scene_query_init())
+@@ -279,10 +289,19 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
+     if (sf.read_color) scene_filter_copy(image, w, h);
      if (sf.normal) args.values[8] = settings[24];
      scene_filter_pass(rp, sf.mix[i], half->view, depth, color, w, h, &args);
-+    if (post) {
-+        SceneConstants final = args;
-+        memcpy(final.values, settings + 26, 4 * sizeof(float));
-+        final.values[8] = cam.target_distance;
-+        scene_filter_copy(image, w, h);
-+        scene_filter_pass(rp, sf.post[i], sf.snapshot.view, depth, color, w, h, &final);
++#ifdef MHGU_SCENE_NR_033
++    // NR receives scene RGB and depth, never the overlay. Focus blur follows reconstruction.
++    if (sf.read_color && settings[30] > 0 && settings[31] > 0 && settings[4] == 0 &&
++        light_mod && settings[25] == 0 && settings[22] == 0)
++        scene_nr_draw(image, color, depth, w, h, &cam, settings, rp, i, &args);
++#endif
+     if (post) {
+         SceneConstants final = args;
+         memcpy(final.values, settings + 26, 4 * sizeof(float));
+         final.values[8] = cam.target_distance;
++        if (light_mod && settings[30] == 2 && settings[31] > 0 && settings[4] == 0 &&
++            settings[25] == 0 && settings[22] == 0 && rm_scene_nr_status() == 1)
++            final.sun[3] = 2; // keep depth-of-field taps on the correct side
+         scene_filter_copy(image, w, h);
+         scene_filter_pass(rp, sf.post[i], sf.snapshot.view, depth, color, w, h, &final);
+     }
+diff --git a/runtime/nvn/vulkan/scene_nr.h b/runtime/nvn/vulkan/scene_nr.h
+new file mode 100644
+index 0000000..cc2d228
+--- /dev/null
++++ b/runtime/nvn/vulkan/scene_nr.h
+@@ -0,0 +1,311 @@
++// Optional Win64 add-on for Light Reconstruction. The driver and the two
++// user-supplied 033 7.0.8 runtime files are NOT part of Relink.
++#pragma once
++#include <windows.h>
++#include <bcrypt.h>
++#include <wchar.h>
++#undef near
++#undef far
++
++bool vk_scene_reprojection(const CamRecord *, const CamRecord *, float[16]);
++
++typedef struct {
++    VkImageView view;
++    VkImage image;
++    VkImageSubresourceRange range;
++    VkFormat format;
++    unsigned width, height, type, writable;
++} NrImage;
++_Static_assert(sizeof(NrImage) == 56, "NGX Vulkan image descriptor, Windows x64");
++typedef unsigned (*NrInit)(const wchar_t *, const wchar_t *, VkInstance, VkPhysicalDevice, VkDevice);
++typedef void *(*NrCreate)(VkCommandBuffer, void *, unsigned, unsigned, unsigned, float, unsigned,
++                          float, float, float, unsigned, unsigned, float, unsigned *);
++typedef unsigned (*NrEval)(VkCommandBuffer, void *, void *, NrImage *, NrImage *, NrImage *, NrImage *,
++                           unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
++                           float, unsigned, float, float, float, unsigned, float, float, float);
++typedef unsigned (*NrRelease)(void *);
++typedef unsigned (*NrCoreInit)(uint64_t, const wchar_t *, VkInstance, VkPhysicalDevice, VkDevice,
++                               PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, unsigned, void *);
++typedef unsigned (*NrAllocate)(void **);
++
++static struct {
++    bool ready, failed, active;
++    HMODULE core, bridge;
++    void *params, *feature;
++    NrCreate create;
++    NrEval eval;
++    NrRelease release;
++    NrRelease destroy;
++    VkDescriptorSetLayout ds;
++    VkPipelineLayout layout;
++    VkPipeline prep, mix[4];
++    SceneTarget input[4]; // display colour, linear depth-buffer sample, camera motion, result
++    CamRecord previous;
++    uint64_t last, submitted;
++    uint32_t w, h;
++} nr;
++
++static bool nr_file(const wchar_t *path, const char *expected) {
++    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
++    if (file == INVALID_HANDLE_VALUE) return false;
++    BCRYPT_ALG_HANDLE algorithm = NULL;
++    BCRYPT_HASH_HANDLE hash = NULL;
++    unsigned char digest[32], tmp[16384];
++    DWORD count;
++    bool ok = false;
++    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0 ||
++        BCryptCreateHash(algorithm, &hash, NULL, 0, NULL, 0, 0) < 0) goto done;
++    for (;;) {
++        if (!ReadFile(file, tmp, sizeof tmp, &count, NULL)) goto done;
++        if (!count) break;
++        if (BCryptHashData(hash, tmp, count, 0) < 0) goto done;
 +    }
-+    if (sf.post_active != post) {
-+        sf.post_active = post;
-+        LOG("[shader-mod] scene post %s mode %g distance %g strength %g range %g target %g\n",
-+            post ? "active" : "off", settings[26], settings[27], settings[28], settings[29], cam.target_distance);
++    if (BCryptFinishHash(hash, digest, sizeof digest, 0) < 0) goto done;
++    const char *hex = "0123456789abcdef";
++    for (int i = 0; i < 32; i++)
++        if (hex[digest[i] >> 4] != expected[i*2] || hex[digest[i] & 15] != expected[i*2+1]) goto done;
++    ok = true;
++done:
++    if (hash) BCryptDestroyHash(hash);
++    if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
++    CloseHandle(file);
++    return ok;
++}
++
++static bool nr_open(void) {
++    if (!g_vk.scene_nr || !strstr(g_vk.props.deviceName, "RTX 50")) {
++        rm_scene_nr_report(-2);
++        LOG("[scene-nr] unavailable: need an RTX 50 GPU and NVIDIA Vulkan extensions\n");
++        return false;
 +    }
-     if (last == UINT64_MAX)
-         LOG("[shader-mod] %s scene filter applied %ux%u -> %ux%u -> RGB, camera %g..%g, FOV %g, format %d, snapshot %d, normals %d\n",
-             rule->owner, w, h, half->w, half->h, cam.near, cam.far, cam.fovy, fmt, sf.read_color, sf.normal != VK_NULL_HANDLE);
-     static int log_camera = -1;
-     if (log_camera < 0) log_camera = !!getenv("MHGU_SCENE_CAMERA_LOG");
-     if (log_camera && (last == UINT64_MAX || frame % 120 == 0))
--        LOG("[shader-mod] up %.2f %.2f %.2f sun %.2f %.2f %.2f right %.2f %.2f %.2f\n",
-+        LOG("[shader-mod] up %.2f %.2f %.2f sun %.2f %.2f %.2f right %.2f %.2f %.2f target %.2f\n",
-             args.up[0], args.up[1], args.up[2], args.sun[0], args.sun[1], args.sun[2],
--            cam.view[0],cam.view[4],cam.view[8]);
-+            cam.view[0],cam.view[4],cam.view[8],cam.target_distance);
-     last = frame;
-     return true;
- failed:
++    wchar_t path[2048], model[2048], dir[2048];
++    DWORD n = GetModuleFileNameW(NULL, dir, 2048);
++    if (!n || n >= 1900 || !wcsrchr(dir, L'\\')) return false;
++    *wcsrchr(dir, L'\\') = 0;
++    wcscat(dir, L"\\LightReconstruction\\NR");
++    swprintf(path, 2048, L"%ls\\nvngx.dll_033vk.dll", dir);
++    swprintf(model, 2048, L"%ls\\nvngx_dlssnr.dll", dir);
++    // Pin the tested private ABI. Never search PATH or execute an installer.
++    if (!nr_file(path, "ff02fbe2536bf7a8bad8e19efd7533a4c1ae2f7782def3934fc300d1289684d2") ||
++        !nr_file(model, "cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed")) {
++        rm_scene_nr_report(-1);
++        LOG("[scene-nr] missing or incompatible 033 7.0.8 components under LightReconstruction/NR\n");
++        return false;
++    }
++    DWORD bytes = sizeof(path)-64;
++    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", L"FullPath",
++                     RRF_RT_REG_SZ, NULL, path, &bytes) != ERROR_SUCCESS || !path[0]) return false;
++    wcscat(path, L"\\_nvngx.dll");
++    DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
++    nr.core = LoadLibraryExW(path, NULL, flags);
++    if (!nr.core) return false;
++    NrCoreInit core_init = (NrCoreInit)GetProcAddress(nr.core,"NVSDK_NGX_VULKAN_Init_Ext2");
++    NrAllocate allocate = (NrAllocate)GetProcAddress(nr.core,"NVSDK_NGX_VULKAN_AllocateParameters");
++    nr.destroy = (NrRelease)GetProcAddress(nr.core,"NVSDK_NGX_VULKAN_DestroyParameters");
++    if (!core_init || !allocate || !nr.destroy) return false;
++    unsigned rc = core_init(0,dir,g_vk.inst,g_vk.phys,g_vk.dev,vkGetInstanceProcAddr,vkGetDeviceProcAddr,0x13,NULL);
++    if (rc != 1 || allocate(&nr.params) != 1 || !nr.params) {
++        LOG("[scene-nr] NGX parameters unavailable: %08x\n",rc);
++        return false;
++    }
++    swprintf(path,2048,L"%ls\\nvngx.dll_033vk.dll",dir);
++    nr.bridge = LoadLibraryExW(path, NULL, flags);
++    if (!nr.bridge) return false;
++    NrInit init = (NrInit)GetProcAddress(nr.bridge,"nr033vk_init");
++    nr.create = (NrCreate)GetProcAddress(nr.bridge,"nr033vk_create");
++    nr.release = (NrRelease)GetProcAddress(nr.bridge,"nr033vk_release");
++    nr.eval = (NrEval)GetProcAddress(nr.bridge,"nr033vk_evaluate");
++    if (!init || !nr.create || !nr.eval || !nr.release) return false;
++    rc = init(model,dir,g_vk.inst,g_vk.phys,g_vk.dev);
++    LOG("[scene-nr] 033 Vulkan init %08x\n",rc);
++    return rc == 1;
++}
++
++void vk_scene_nr_idle(void) {
++    // Called with the render thread parked and GPU idle. Relink exits via _exit.
++    if (nr.feature) nr.release(nr.feature);
++    if (nr.params) nr.destroy(nr.params);
++    nr.feature = nr.params = NULL;
++}
++
++static bool nr_target(SceneTarget *t, VkFormat fmt, uint32_t w, uint32_t h) {
++    if (t->view && t->w == w && t->h == h) return true;
++    VkFormatProperties props;
++    vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &props);
++    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++    if ((props.optimalTilingFeatures & need) != need) return false;
++    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
++        .format = fmt, .extent = {w,h,1}, .mipLevels = 1, .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
++        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                 VK_IMAGE_USAGE_TRANSFER_DST_BIT};
++    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
++    VkImage img;
++    VmaAllocation mem;
++    if (vmaCreateImage(g_vk.vma,&ci,&ai,&img,&mem,NULL) != VK_SUCCESS) return false;
++    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img,
++        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
++    VkImageView view;
++    if (vkCreateImageView(g_vk.dev,&vi,NULL,&view) != VK_SUCCESS) {
++        vmaDestroyImage(g_vk.vma,img,mem);
++        return false;
++    }
++    if (t->view) vk_defer_view(t->view);
++    if (t->image) vk_defer_image(t->image,t->mem);
++    *t = (SceneTarget){img,mem,view,fmt,w,h};
++    vk_image_init_layout(vk_cmd(),img,VK_IMAGE_ASPECT_COLOR_BIT);
++    return true;
++}
++
++// GU stores pre-exposure colour. Use a soft shoulder for bright emitters
++// and preserve the full original range when transferring the model delta.
++#define NR_DISPLAY "vec3 display(vec3 c){vec3 x=2.1*max(c,vec3(0));return x/(1.0+max(x-0.78,vec3(0)));}\n"
++static const char nr_compute_src[] =
++    "#version 450\n"
++    "layout(local_size_x=8,local_size_y=8) in;\n"
++    "layout(binding=0)uniform sampler2D rgb;\n"
++    "layout(binding=1)uniform sampler2D z;\n"
++    "layout(binding=2,rgba16f)writeonly uniform image2D col;\n"
++    "layout(binding=3,r32f)writeonly uniform image2D dep;\n"
++    "layout(binding=4,rg32f)writeonly uniform image2D mv;\n"
++    "layout(push_constant)uniform C{mat4 reproj;vec4 reset;} pc;\n"
++    NR_DISPLAY
++    "void main(){ivec2 p=ivec2(gl_GlobalInvocationID.xy),s=imageSize(dep);"
++    "if(any(greaterThanEqual(p,s)))return;"
++    "float d=texelFetch(z,p,0).r;vec2 uv=(vec2(p)+0.5)/vec2(s);"
++    "vec4 q=pc.reproj*vec4(uv*vec2(2,-2)+vec2(-1,1),d,1);"
++    "vec2 v=vec2(0);if(pc.reset.x==0.0 && q.w>1e-6){"
++    "v=clamp((q.xy/q.w)*vec2(0.5,-0.5)+0.5-uv,vec2(-1),vec2(1));}"
++    "imageStore(mv,p,vec4(v,0,0));imageStore(dep,p,vec4(d,0,0,0));"
++    "imageStore(col,p,vec4(display(texelFetch(rgb,p,0).rgb),1));}\n";
++
++static const char nr_mix_src[] =
++    "#version 450\n"
++    "layout(binding=0)uniform sampler2D result;\n"
++    "layout(binding=1)uniform sampler2D base;\n"
++    "layout(push_constant)uniform C{vec4 ctl;} pc;\n"
++    "layout(location=0)out vec4 color;\n"
++    NR_DISPLAY
++    "void main(){ivec2 p=ivec2(gl_FragCoord.xy);"
++    "if(pc.ctl.x>1.5 && p.x<textureSize(base,0).x/2){color=vec4(0);return;}"
++    "vec3 c=texelFetch(base,p,0).rgb;vec3 n=texelFetch(result,p,0).rgb;"
++    "if(any(isnan(n))||any(isinf(n))){color=vec4(0);return;}"
++    "vec3 delta=(clamp(n,vec3(0),vec3(1))-display(c))/2.1;"
++    "color=vec4(max(vec3(0),c+delta),1);}\n";
++#undef NR_DISPLAY
++
++static bool nr_pipelines(void) {
++    VkDescriptorSetLayoutBinding bindings[5];
++    for (unsigned i = 0; i < 5; i++)
++        bindings[i] = (VkDescriptorSetLayoutBinding){i, i<2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
++            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
++    VkDescriptorSetLayoutCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++        .bindingCount = 5, .pBindings = bindings};
++    if (vkCreateDescriptorSetLayout(g_vk.dev,&ds,NULL,&nr.ds) != VK_SUCCESS) return false;
++    VkPushConstantRange pc = {VK_SHADER_STAGE_COMPUTE_BIT,0,80};
++    VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++        .setLayoutCount = 1, .pSetLayouts = &nr.ds, .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
++    if (vkCreatePipelineLayout(g_vk.dev,&layout,NULL,&nr.layout) != VK_SUCCESS) return false;
++    VkShaderModule cs = vk_compile_glsl(nr_compute_src,STAGE_COMPUTE,"nr.prep");
++    if (!cs) return false;
++    VkComputePipelineCreateInfo create = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs, .pName = "main"}, .layout = nr.layout};
++    VkResult rc = vkCreateComputePipelines(g_vk.dev,g_vk.pcache,1,&create,NULL,&nr.prep);
++    vkDestroyShaderModule(g_vk.dev,cs,NULL);
++    return rc == VK_SUCCESS;
++}
++
++static void nr_prepare(VkCommandBuffer cb, VkImageView depth, float *constants) {
++    VkDescriptorSet set = vk_alloc_set(nr.ds);
++    VkImageView views[] = {sf.snapshot.view,depth,nr.input[0].view,nr.input[1].view,nr.input[2].view};
++    VkDescriptorImageInfo images[5];
++    VkWriteDescriptorSet wr[5];
++    for (unsigned i = 0; i < 5; i++) {
++        images[i] = (VkDescriptorImageInfo){i < 2 ? vk_default_sampler(false) : VK_NULL_HANDLE,
++                                             views[i], VK_IMAGE_LAYOUT_GENERAL};
++        wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .dstSet = set, .dstBinding = i, .descriptorCount = 1, .pImageInfo = &images[i],
++            .descriptorType = i<2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
++    }
++    vkUpdateDescriptorSets(g_vk.dev,5,wr,0,NULL);
++    vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_COMPUTE,nr.prep);
++    vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_COMPUTE,nr.layout,0,1,&set,0,NULL);
++    vkCmdPushConstants(cb,nr.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,80,constants);
++    vkCmdDispatch(cb,(nr.w+7)/8,(nr.h+7)/8,1);
++    vk_full_barrier(cb);
++}
++
++static void scene_nr_draw(VkImage image, VkImageView color, VkImageView depth, unsigned w, unsigned h,
++                          const CamRecord *cam, const float *s, VkRenderPass rp, unsigned index,
++                          const SceneConstants *args) {
++    if (nr.failed || !image || !w || !h) return;
++    if (sf.snapshot.format != VK_FORMAT_R8G8B8A8_UNORM) {
++        rm_scene_nr_report(-4);
++        return;
++    }
++    if (!nr.ready) {
++        if (!nr_open() || !nr_pipelines()) goto failed;
++        nr.ready = true;
++    }
++    if (!nr.mix[index]) {
++        VkShaderModule fs = vk_compile_glsl(nr_mix_src,STAGE_FRAGMENT,"nr.mix");
++        if (!fs) goto failed;
++        nr.mix[index] = fullscreen_pipeline(rp,sf.layout,fs,true);
++        vkDestroyShaderModule(g_vk.dev,fs,NULL);
++        if (!nr.mix[index]) goto failed;
++    }
++    if (nr.feature && (nr.w != w || nr.h != h)) {
++        if (nr.submitted > vk_completed_seq()) { rm_scene_nr_report(0); return; }
++        nr.release(nr.feature);
++        nr.feature = NULL;
++        nr.active = false;
++    }
++    VkCommandBuffer cb = vk_cmd();
++    unsigned rc = 0;
++    if (!nr.feature) {
++        const VkFormat formats[] = {half_format,VK_FORMAT_R32_SFLOAT,VK_FORMAT_R32G32_SFLOAT,half_format};
++        for (unsigned i = 0; i < 4; ++i)
++            if (!nr_target(nr.input+i,formats[i],w,h)) goto failed;
++        nr.w = w;
++        nr.h = h;
++        nr.feature = nr.create(cb,nr.params,w,h,1,s[31],0,s[32],s[33],s[34],1,0,s[33],&rc);
++        LOG("[scene-nr] create %ux%u %08x\n",w,h,rc);
++        if (!nr.feature || rc != 1) goto failed;
++    }
++    float pc[20] = {0};
++    bool reset = !nr.active || nr.last+1 != g_present_count || cam->cam != nr.previous.cam ||
++                 fabsf(cam->fovy-nr.previous.fovy) > 0.1f ||
++                 !vk_scene_reprojection(cam,&nr.previous,pc);
++    for (int i = 12; i < 15; ++i)
++        if (fabsf(cam->view[i]-nr.previous.view[i]) > 500.f) reset = true;
++    pc[16] = reset;
++    scene_filter_copy(image,w,h);
++    nr_prepare(cb,depth,pc);
++    NrImage inputs[4];
++    for (unsigned i = 0; i < 4; ++i) {
++        SceneTarget *t = nr.input+i;
++        inputs[i] = (NrImage){t->view,t->image,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1},t->format,w,h,0,i==3};
++    }
++    nr.submitted = vk_pending_seq();
++    rc = nr.eval(cb,nr.feature,nr.params,inputs,inputs+1,inputs+2,inputs+3,w,h,w,h,
++                 0,reset,s[31],0,s[32],s[33],s[34],1,(float)w,(float)h,s[33]);
++    vk_full_barrier(cb);
++    if (rc != 1) {
++        LOG("[scene-nr] evaluate failed %08x\n",rc);
++        goto failed;
++    }
++    SceneConstants ctl = *args;
++    ctl.projection[0] = s[30];
++    scene_filter_pass(rp,nr.mix[index],nr.input[3].view,sf.snapshot.view,color,w,h,&ctl);
++    if (!nr.active) LOG("[scene-nr] DLSSNR evaluated %ux%u, native resolution, camera motion\n",w,h);
++    if (rm_scene_nr_status() != 1) rm_scene_nr_report(1);
++    nr.active = true;
++    nr.previous = *cam;
++    nr.last = g_present_count;
++    return;
++failed:
++    if (rm_scene_nr_status() >= 0 || rm_scene_nr_status() == -4) rm_scene_nr_report(-3);
++    nr.failed = true;
++    LOG("[scene-nr] unavailable; keeping original lighting\n");
++}
+diff --git a/runtime/nvn/vulkan/vk.h b/runtime/nvn/vulkan/vk.h
+index af80a0f..194c9ff 100644
+--- a/runtime/nvn/vulkan/vk.h
++++ b/runtime/nvn/vulkan/vk.h
+@@ -49,6 +49,7 @@ typedef struct {
+     // importing one stops the game from starting)
+     PFN_vkGetSemaphoreCounterValue get_semaphore_counter;
+     PFN_vkWaitSemaphores wait_semaphores;
++    bool scene_nr;            // optional Win64 neural rendering backend
+     bool ray_query;           // optional scene filter path on Vulkan 1.2+
+     bool api11;                // a device below Vulkan 1.2 (or MHGU_VK11=1): no 1.2 structures, SPIR-V 1.3, no FSR
+     bool fences;               // no timeline semaphores (always with api11): exec.c numbers submissions with fences
+@@ -109,6 +110,7 @@ void vk_queue_lock(void);
+ void vk_queue_unlock(void);
+ bool vk_present_is_fifo(void);  // (device.c) the swapchain shows every picture presented
+ void vk_full_barrier(VkCommandBuffer cb);
++void vk_scene_nr_idle(void);
+ void vk_end_pass(void);
+ 
+ // ---- step markers: which step the GPU was in when the device was lost (gpusteps.c; on in compatibility mode)
+diff --git a/runtime/runtime_mod.c b/runtime/runtime_mod.c
+index 563a2e5..9e02263 100644
+--- a/runtime/runtime_mod.c
++++ b/runtime/runtime_mod.c
+@@ -9490,6 +9490,9 @@ static RmSetting *scene_switch, *scene_param[RM_SCENE_PARAMS];
+ static pthread_mutex_t scene_config_lock = PTHREAD_MUTEX_INITIALIZER;
+ static float scene_values[RM_SCENE_PARAMS];
+ static int filter_enabled;
++static atomic_int nr_status;
++int rm_scene_nr_status(void) { return atomic_load(&nr_status); }
++void rm_scene_nr_report(int status) { atomic_store(&nr_status, status); }
+ 
+ static void publish_scene_options(void) {
+     int on = !mod_skip(filter_owner) && (!scene_switch || scene_switch->bval);
+diff --git a/runtime/runtime_mod_lua.c b/runtime/runtime_mod_lua.c
+index 6be0b0d..2288a21 100644
+--- a/runtime/runtime_mod_lua.c
++++ b/runtime/runtime_mod_lua.c
+@@ -16,6 +16,7 @@
+ #include "runtime_mod_internal.h"
+ #include "touch_track.h"
+ #include "runtime_mod_lua.h"
++#include "runtime_render_hooks.h"
+ 
+ #ifdef RM_USE_LUAJIT
+ #include <luajit.h>
+@@ -304,6 +305,7 @@ static int l_setting(lua_State *L, int kind) {
+     lua_pushinteger(L, slot + 1);
+     return 1;
+ }
++static int l_scene_nr_status(lua_State *L) { lua_pushinteger(L, rm_scene_nr_status()); return 1; }
+ static int l_reset_settings(lua_State *L) { rm_host_reset_settings(lua_mod(L)); return 0; }
+ static int l_setting_bool(lua_State *L) { return l_setting(L, RM_SET_BOOL); }
+ static int l_setting_int(lua_State *L) { return l_setting(L, RM_SET_INT); }
+@@ -3072,6 +3074,9 @@ static void open_libs(lua_State *L, const char *mod_dir) {
+         {"config_get_text", l_config_get_text},
+         {"config_get_float", l_config_get_float},
+         {"reset_settings", l_reset_settings},
++#ifdef MHGU_SCENE_NR_033
++        {"scene_nr_status", l_scene_nr_status},
++#endif
+         {"setting_bool", l_setting_bool},
+         {"setting_int", l_setting_int},
+         {"setting_choice", l_setting_choice},
 diff --git a/runtime/runtime_render_hooks.h b/runtime/runtime_render_hooks.h
-index abe5c2f..afb6be1 100644
+index afb6be1..23a852a 100644
 --- a/runtime/runtime_render_hooks.h
 +++ b/runtime/runtime_render_hooks.h
-@@ -14,7 +14,7 @@ void rm_render_nvn_args_bridge(void *cpu, const char *sig, void *out);
+@@ -14,7 +14,9 @@ void rm_render_nvn_args_bridge(void *cpu, const char *sig, void *out);
  
  // Game thread selects the owner after load. Renderer reads a value snapshot.
  void rm_render_watch_scene(const char *id);
--#define RM_SCENE_PARAMS 26
-+#define RM_SCENE_PARAMS 30
+-#define RM_SCENE_PARAMS 30
++#define RM_SCENE_PARAMS 35
++int rm_scene_nr_status(void);
++void rm_scene_nr_report(int status);
  int rm_render_scene_options(float out[RM_SCENE_PARAMS]);
  
  // HLE route access bound from runtime/main.c (dispatch.c is not linked in headless runtime-mod tests, so no direct
-diff --git a/tests/mod-shaders/first/shaders/scene.post.glsl b/tests/mod-shaders/first/shaders/scene.post.glsl
-new file mode 100644
-index 0000000..7626d32
---- /dev/null
-+++ b/tests/mod-shaders/first/shaders/scene.post.glsl
-@@ -0,0 +1 @@
-+vec4 relink_filter(ivec2 p) { return vec4(texelFetch(inputImage, p, 0).rgb * scene.p.z, 1.0); }
+diff --git a/tests/mod-shaders/first/shaders/scene.half.glsl b/tests/mod-shaders/first/shaders/scene.half.glsl
+index 68d0e27..cca6c2d 100644
+--- a/tests/mod-shaders/first/shaders/scene.half.glsl
++++ b/tests/mod-shaders/first/shaders/scene.half.glsl
+@@ -1 +1,2 @@
++#define RELINK_FILTER_OPAQUE 1
+ vec4 relink_filter(ivec2 p) { return texelFetch(inputImage, p*2, 0); }
 diff --git a/tests/test_mod_shaders.c b/tests/test_mod_shaders.c
-index eb77d48..d7b91d6 100644
+index d7b91d6..2e5486b 100644
 --- a/tests/test_mod_shaders.c
 +++ b/tests/test_mod_shaders.c
 @@ -19,6 +19,7 @@ int main(int argc, char **argv) {
      assert(rm_scene_filter() && !strcmp(rm_scene_filter()->owner, "first"));
      assert(strstr(rm_scene_filter()->half, "inputImage"));
      assert(rm_scene_filter()->normal && strstr(rm_scene_filter()->normal, "sceneDepth"));
-+    assert(rm_scene_filter()->post && strstr(rm_scene_filter()->post, "scene.p"));
++    assert(rm_scene_filter()->opaque);
+     assert(rm_scene_filter()->post && strstr(rm_scene_filter()->post, "scene.p"));
      assert(rm_shader_enabled());
      const RmShader *edit = rm_shader_find(STAGE_FRAGMENT, id);
-     assert(edit && edit->after && !strcmp(edit->owner, "first"));
-@@ -37,7 +38,7 @@ int main(int argc, char **argv) {
-     rm_shader_load("second", path);
-     // A mix shader without a half shader cannot take over a pair.
-     assert(!strcmp(rm_scene_filter()->owner, "first") && strstr(rm_scene_filter()->mix, "vec4(0.0)"));
--    assert(rm_scene_filter()->normal);
-+    assert(rm_scene_filter()->normal && rm_scene_filter()->post);
-     edit = rm_shader_find(STAGE_FRAGMENT, id);
-     assert(edit && !edit->after && !strcmp(edit->owner, "second"));
-     assert(rm_shader_find(STAGE_VERTEX, id) == vertex);
 diff --git a/tests/test_runtime_mod.c b/tests/test_runtime_mod.c
-index 9b99f0f..f40b8a1 100644
+index ea78af5..04ae72d 100644
 --- a/tests/test_runtime_mod.c
 +++ b/tests/test_runtime_mod.c
-@@ -1845,6 +1845,10 @@ static void test_scene_filter_settings(void) {
-         "rm.setting_float{id='scene_23',default=1,min=0,max=2,step=0.25}\n"
-         "rm.setting_float{id='scene_24',default=0.75,min=0,max=2,step=0.25}\n"
-         "rm.setting_bool{id='scene_25',default=false}\n"
-+        "rm.setting_choice{id='scene_26',choices={'off','auto','manual'},default='off'}\n"
-+        "rm.setting_float{id='scene_27',default=600,min=50,max=10000,step=10}\n"
-+        "rm.setting_float{id='scene_28',default=1,min=0,max=2,step=0.05}\n"
-+        "rm.setting_float{id='scene_29',default=0.25,min=0.05,max=0.8,step=0.025}\n"
+@@ -1849,6 +1849,8 @@ static void test_scene_filter_settings(void) {
+         "rm.setting_float{id='scene_27',default=600,min=50,max=10000,step=10}\n"
+         "rm.setting_float{id='scene_28',default=1,min=0,max=2,step=0.05}\n"
+         "rm.setting_float{id='scene_29',default=0.25,min=0.05,max=0.8,step=0.025}\n"
++        "rm.setting_choice{id='scene_30',choices={'off','on','split'},default='off'}\n"
++        "rm.setting_float{id='scene_34',default=0.5,min=0,max=1,step=0.05}\n"
          "rm.setting_action{id='restore',fn=function() rm.reset_settings() end}\n");
      start(ids, 2);
      float p[RM_SCENE_PARAMS];
-@@ -1853,9 +1857,14 @@ static void test_scene_filter_settings(void) {
-     rm_render_watch_scene(ids[0]);
+@@ -1858,6 +1860,9 @@ static void test_scene_filter_settings(void) {
      CHECK(rm_render_scene_options(p) && p[0] == 1.25f && p[1] == 0 && p[7] == 1);
      CHECK(p[20] == 0.75f && p[21] == -45.f);
-+    CHECK(p[26] == 0 && p[27] == 600 && p[28] == 1 && p[29] == 0.25f);
+     CHECK(p[26] == 0 && p[27] == 600 && p[28] == 1 && p[29] == 0.25f);
++    CHECK(p[30] == 0 && p[31] == 0 && p[34] == 0.5f);
++    rm_ui_set_choice("rm.filter-controls.scene_30", 2);
++    rm_ui_set_float("rm.filter-controls.scene_34", 0.75);
      rm_ui_set_float("rm.filter-controls.scene_23", 0.5);
      rm_ui_set_float("rm.filter-controls.scene_24", 1.5);
      rm_ui_adjust("rm.filter-controls.scene_25", 1);
-+    rm_ui_set_choice("rm.filter-controls.scene_26", 2);
-+    rm_ui_set_float("rm.filter-controls.scene_27", 2000);
-+    rm_ui_set_float("rm.filter-controls.scene_28", 0.5);
-+    rm_ui_set_float("rm.filter-controls.scene_29", 0.125);
-     rm_ui_adjust("rm.filter-controls.scene_22", 1);
-     rm_ui_set_float("rm.filter-controls.scene_21", 35);
-     rm_ui_set_float("rm.filter-controls.gain", 2.5);
-@@ -1865,6 +1874,7 @@ static void test_scene_filter_settings(void) {
+@@ -1874,6 +1879,10 @@ static void test_scene_filter_settings(void) {
      runtime_mods_frame(.016f);
      CHECK(rm_render_scene_options(p) && p[0] == 2.5f && p[7] == 0 && p[15] == 0 && p[21] == 35.f && p[22] == 1);
      CHECK(p[23] == 0.5f && p[24] == 1.5f && p[25] == 1);
-+    CHECK(p[26] == 2 && p[27] == 2000 && p[28] == 0.5f && p[29] == 0.125f);
++    CHECK(p[30] == 2 && p[34] == 0.75f);
++    rm_scene_nr_report(-1);
++    CHECK(rm_scene_nr_status() == -1);
++    rm_scene_nr_report(0);
+     CHECK(p[26] == 2 && p[27] == 2000 && p[28] == 0.5f && p[29] == 0.125f);
      rm_ui_adjust("rm.filter-controls.scene_enabled", -1);
      runtime_mods_frame(.016f);
-     CHECK(!rm_render_scene_options(p));
-@@ -1874,6 +1884,7 @@ static void test_scene_filter_settings(void) {
-     runtime_mods_frame(.016f);
-     CHECK(rm_render_scene_options(p) && p[0] == 1.25f && p[7] == 1 && p[15] == 1 && p[21] == -45.f && p[22] == 0);
-     CHECK(p[23] == 1.f && p[24] == 0.75f && p[25] == 0);
-+    CHECK(p[26] == 0 && p[27] == 600 && p[28] == 1 && p[29] == 0.25f);
-     rm_render_watch_scene(ids[1]);
-     CHECK(!rm_render_scene_options(p));
-     CHECK(rm_ui_save() == 0 && !rm_ui_dirty());
-@@ -1882,6 +1893,7 @@ static void test_scene_filter_settings(void) {
-     start(ids, 2);
-     rm_render_watch_scene(ids[0]);
-     CHECK(rm_render_scene_options(p) && p[0] == 1.25f && p[7] == 1 && p[15] == 1);
-+    CHECK(p[26] == 0 && p[27] == 600 && p[28] == 1 && p[29] == 0.25f);
-     rm_render_watch_scene(ids[1]);
-     CHECK(!rm_render_scene_options(p));
-     stop();
+@@ -4387,13 +4396,23 @@ static void test_native_scene(void) {
+     CHECK(!scene_filter_ready(world, false, false));  // mask target using the same depth
+     CHECK(!scene_filter_ready(world, true, true));    // attachment feedback
+     CHECK(scene_filter_ready(world, false, true));    // Hub without translucent draws
++    CHECK(scene_filter_boundary(world, 7, false, true));
++    CHECK(!scene_filter_boundary(world, 4, false, true));
++    CHECK(!scene_filter_boundary(world, 7, true, true));
++    CHECK(!scene_filter_boundary(world, 7, false, false));
++    CHECK(!scene_filter_boundary(other, 7, false, true));
++    world->closed = true;
++    CHECK(!scene_filter_boundary(scene_filter_begin(&history, 1, 10, 20), 7, false, true));
++    world->closed = false;
+     CHECK(!scene_pass_ready(world));                  // geometry queue uses its existing rule
+     scene_pass_draw(world, 7, false, true);
+     CHECK(scene_filter_ready(world, false, false));
+     CHECK(scene_pass_ready(world) && !scene_pass_ready(other));
+     scene_filter_clear(&history, 11, 0);
+     CHECK(scene_pass_ready(world) && !other->writes);
++    world->closed = true;
+     scene_filter_clear(&history, 0, 20);
++    CHECK(!world->closed);
+     CHECK(!scene_pass_ready(world) && !world->writes);
+     CHECK(!scene_filter_ready(world, false, true));
+     scene_pass_draw(world, 7, true, false);

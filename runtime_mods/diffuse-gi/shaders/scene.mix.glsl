@@ -73,7 +73,7 @@ vec3 relight(ivec2 p, ivec2 limit, float depth, float nz, vec4 fit, vec3 indirec
     float confidence = fit.w*smoothstep(0.40,0.91,length(fit.xyz));
     float level = clamp(scene.t.y,0.0,1.5)*surface*confidence;
     float contrast = clamp(scene.r.x,0.0,2.0)*surface;
-    float detail = scene.t.w>0.0 ? scene.t.w*surface*detailAt(p,limit,depth,nz,lum) : 0.0;
+    float detail = scene.t.w>0.0 && surface>0.0 ? scene.t.w*surface*detailAt(p,limit,depth,nz,lum) : 0.0;
 
     float sky = clamp(dot(N,up),-1.0,1.0);
     float ndl = dot(N,L);
@@ -122,6 +122,23 @@ vec3 relight(ivec2 p, ivec2 limit, float depth, float nz, vec4 fit, vec3 indirec
     return atmosphere(c/2.1,z);
 }
 
+void accumulateTap(ivec2 at, ivec2 tap, ivec2 p, float z, float nz, float sigma, vec2 slope,
+                   float spatial, bool composite, inout vec4 sum, inout vec4 normals,
+                   inout float weights, inout float visibilityLoss) {
+    vec2 dp = vec2(p-at);
+    float dz = (rawZ(p)-z-clamp(dot(slope,dp),-0.06*nz,0.06*nz))/sigma;
+    float w = exp2(-spatial*dot(dp,dp) - 0.8*dz*dz);
+    vec4 sampleGI = texelFetch(inputImage,tap,0);
+    if (composite) {
+        normals += texelFetch(sceneNormals,tap,0)*w;
+        float ao = floor(sampleGI.a/64.0);
+        visibilityLoss += (sampleGI.a - 64.0*ao)*(w/63.0);
+        sampleGI.a = ao/31.0;
+    }
+    sum += sampleGI*w;
+    weights += w;
+}
+
 vec4 relink_filter(ivec2 at) {
     ivec2 limit = textureSize(sceneDepth,0)-1;
     int mode = scene.q.x==0.0 && scene.sun.w>1.5 ? 8 : int(scene.q.x);
@@ -145,23 +162,36 @@ vec4 relink_filter(ivec2 at) {
     bool denoise = (!rtSplit || at.x>=center) && scene.q.w > 0.5 && (mode == 6 || mode == 7 || mode == 8 || mode <= 3);
     int r = (scene.q.y < 0.5 ? 1 : 2) + (denoise ? 1 : 0);
     float spatial = denoise ? 0.061 : 0.105;
-    for (int y=-r; y<=r; y++) {
-        for (int x=-r; x<=r; x++) {
-            ivec2 tap = clamp(at/2 + ivec2(x,y),ivec2(0),end);
-            ivec2 p = min(tap*2+1,limit);
-            if (split && (p.x<center)!=(at.x<center)) continue;
-            vec2 dp = vec2(p-at);
-            float dz = (rawZ(p)-z-clamp(dot(slope,dp),-0.06*nz,0.06*nz))/sigma;
-            float w = exp2(-spatial*dot(dp,dp) - 0.8*dz*dz);
-            vec4 sampleGI = texelFetch(inputImage,tap,0);
-            if (composite) {
-                normals += texelFetch(sceneNormals,tap,0)*w;
-                float ao = floor(sampleGI.a/64.0);
-                visibilityLoss += (sampleGI.a - 64.0*ao)*(w/63.0);
-                sampleGI.a = ao/31.0;
+    // The common interior needs neither tap clamping nor split tests.
+    // Keep the exact sample order, per-tap Z and bilateral weights at the borders.
+    ivec2 anchor = at>>1;
+    bool interior = !split && all(greaterThanEqual(anchor,ivec2(r))) &&
+                    all(lessThanEqual((anchor+r)*2+1,limit));
+    // Constant column offsets let the GPU schedule multiple independent
+    // texture reads per iteration. The 5x5 and 7x7 kernels share the
+    // same centre five columns. No radius, precision or tap-count change.
+    if (interior && composite && r >= 2) {
+        for (int y=-r; y<=r; y++) {
+            ivec2 row = anchor + ivec2(0,y);
+#define COL(X) accumulateTap(at,row+ivec2(X,0),row*2+ivec2(2*(X)+1,1),z,nz,sigma,slope,spatial,true,sum,normals,weights,visibilityLoss)
+            if (r == 3) COL(-3);
+            COL(-2);
+            COL(-1);
+            COL(0);
+            COL(1);
+            COL(2);
+            if (r == 3) COL(3);
+#undef COL
+        }
+    } else {
+        for (int y=-r; y<=r; y++) {
+            for (int x=-r; x<=r; x++) {
+                ivec2 tap = anchor+ivec2(x,y);
+                tap = clamp(tap,ivec2(0),end);
+                ivec2 p = min(tap*2+1,limit);
+                if (split && (p.x<center)!=(at.x<center)) continue;
+                accumulateTap(at,tap,p,z,nz,sigma,slope,spatial,composite,sum,normals,weights,visibilityLoss);
             }
-            sum += sampleGI*w;
-            weights += w;
         }
     }
     vec4 gi = sum / max(weights,0.12);

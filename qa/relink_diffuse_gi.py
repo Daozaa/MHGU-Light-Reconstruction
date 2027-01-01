@@ -10,7 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src/MHGU_Diffuse_GI/mhguxx-relink/runtime_mods/diffuse-gi"
-BASE = ROOT / "build/relink-gi-main/build"
+if not SOURCE.is_dir():
+    SOURCE = ROOT / "runtime_mods/diffuse-gi"
+BASE = ROOT / "build/relink-gi7/build"
 FIXTURE = ROOT / "qa/runs/wardrobe-picker-20261227-150550"
 GAME = Path("D:/MHGU/Windows-MHGUXX-Relink")
 
@@ -18,7 +20,7 @@ GAME = Path("D:/MHGU/Windows-MHGUXX-Relink")
 def run(a):
     out = ROOT / "qa/runs" / ("gi-" + a.tag + "-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
     print(out, flush=True)
-    out.mkdir()
+    out.mkdir(parents=True)
     for folder in ("save/save_0", "runtime_mods", "mods", "engine_modules"):
         (out / folder).mkdir(parents=True)
     if a.snapshot:
@@ -76,6 +78,8 @@ rm.event('host.frame',function()
         assert(rm.config_get_choice('scene_4') == '合成')
         assert(rm.config_get_choice('scene_16') == '自然')
         assert(rm.config_get_choice('scene_26') == '关闭')
+        assert(rm.config_get_choice('scene_30') == '关闭')
+        assert(math.abs(rm.config_get_float('scene_31') - 0.75) < 0.001)
         assert(math.abs(rm.config_get_float('scene_27') - 600) < 0.001)
         assert(math.abs(rm.config_get_float('scene_28') - 0.90) < 0.001)
         assert(math.abs(rm.config_get_float('scene_29') - 0.30) < 0.001)
@@ -166,6 +170,15 @@ end)
                     send("gpuprof")
                     time.sleep(.45)
             shot("scene")
+            if a.neural:
+                log_text = read()
+                if a.neural == "on":
+                    assert "[scene-nr] DLSSNR evaluated " + a.size in log_text
+                    assert "evaluate failed" not in log_text
+                if a.neural == "fallback":
+                    assert "[scene-nr] unavailable" in log_text and "DLSSNR evaluated" not in log_text
+                if a.neural == "off":
+                    assert "[scene-nr]" not in log_text
             if a.talk:
                 # From the village entrance in the reference save.
                 send("STICK_UP 265")
@@ -194,12 +207,14 @@ end)
                 key("Return")
                 pad("DOWN")
                 key("Return")
-                pad("DOWN", 4)
-                shot("sliders")
-                pad("RIGHT")
-                shot("stepped")
+                shot("groups")
+                pad("DOWN", 9)
                 key("Return")
-                shot("number")
+                shot("neural")
+                pad("DOWN", 6)
+                key("Return")
+                shot("status")
+                key("F1")
             if a.walk_hub:
                 # At the entrance translucent draws are always present. Walk deep
                 # into the plaza and across the counter where they disappear.
@@ -242,10 +257,12 @@ end)
                     assert "normals 1" in s
                 if expect and a.legacy:
                     assert "normals 0" in s
-                wants_rt = opts.get("scene_7") == "true" and expect
+                wants_rt = (opts.get("scene_7") == "true" and expect and
+                            opts.get("scene_4") not in ("表面法线", "仅反射"))
                 if expect and (target / "shaders/scene.post.glsl").exists():
                     mode = {"关闭": 0, "自动": 1, "手动": 2}[opts.get("scene_26", "关闭")]
-                    enabled = bool(mode) and float(opts.get("scene_28", "0.90")) > 0
+                    enabled = (bool(mode) and float(opts.get("scene_28", "0.90")) > 0 and
+                               opts.get("scene_4", "合成") in ("合成", "左原图 · 右合成"))
                     before = s.split("Scene defaults restored")[0]
                     assert ("scene post unavailable" in before) == (a.invalid_post and enabled)
                     assert ("scene post active" in before) == (enabled and not a.invalid_post)
@@ -289,7 +306,8 @@ if __name__ == "__main__":
     p.add_argument("--visit", choices=("hub","bherna"))
     p.add_argument("--walk-hub", action="store_true")
     p.add_argument("--talk", action="store_true", help="Capture village dialogue from the Bherna reference position")
-    p.add_argument("--f1", action="store_true", help="Capture the Runtime-Mod sliders and precise entry on desktop")
+    p.add_argument("--f1", action="store_true", help="Capture F1 groups, DLSSNR controls and renderer status")
+    p.add_argument("--neural", choices=("on", "off", "fallback"), help="Assert the observed NR backend state")
     p.add_argument("--trace", action="store_true")
     p.add_argument("--camera-log", action="store_true")
     p.add_argument("--no-ray-query", action="store_true")

@@ -1,3 +1,4 @@
+#define RELINK_FILTER_OPAQUE 1
 // Directional horizon integration. All distances below are in GU view space.
 // View Z is positive away from the camera. The normal of a front-facing plane is -Z.
 float viewZ(float d) {
@@ -43,6 +44,7 @@ vec3 colorAt(ivec2 at) { return clamp(texelFetch(inputImage,at,0).rgb*2.1,0.0,1.
 // Find the first front-to-back crossing. Reject discontinuities wider than the
 // estimated thickness, then refine in view space instead of interpolating depth.
 vec4 reflection(vec3 P, vec3 N, vec3 base, ivec2 size, float phase) {
+    if (scene.s.w < 0.5 || scene.q.z <= 0.0) return vec4(0.0);
     vec3 V = normalize(P), R = reflect(V,N);
     float grazing = 1.0 - clamp(-dot(V,N),0.0,1.0);
     float rough = clamp(scene.r.y,0.0,1.0);
@@ -50,7 +52,7 @@ vec4 reflection(vec3 P, vec3 N, vec3 base, ivec2 size, float phase) {
     float gloss = 1.0 - 0.79*smoothstep(0.08,0.44,saturation);
     float fresnel = 0.095 + 0.72*pow(grazing,3.5);
     float gain = scene.q.z * fresnel * gloss * (1.0-0.84*rough) * smoothstep(-0.2,0.26,R.z);
-    if (gain < 0.007 || scene.s.w < 0.5) return vec4(0.0);
+    if (gain < 0.007) return vec4(0.0);
     int steps = scene.q.y < 0.5 ? 12 : (scene.q.y < 1.5 ? 22 : 34);
     float range = min(1700.0,1.65*P.z);
     float bias = max(0.75,0.003*P.z);
@@ -80,6 +82,7 @@ vec4 reflection(vec3 P, vec3 N, vec3 base, ivec2 size, float phase) {
         float confidence = 1.0-smoothstep(0.12*thickness,thickness,abs(S.z-Q.z));
         confidence *= smoothstep(3.0*bias,12.0*bias,t) * (1.0-smoothstep(0.55,1.0,t/range));
         confidence *= smoothstep(-0.05,0.22,-dot(normalAt(hit,S,scale,size-1),R)) * edgeWeight(uv);
+        if (confidence == 0.0) return vec4(0.0);
         vec3 c = colorAt(hit)*2.0;
         float blur = min(0.018,0.06*rough*rough*t/Q.z)*float(size.y);
         float a = phase*6.283185;
@@ -213,6 +216,7 @@ void traceDiffuse(vec3 P, vec3 N, ivec2 size, float radius, float aoRadius,
         float confidence = 1.0-smoothstep(0.004,0.023,abs(hit.z-z)/hit.z);
         float d2 = t*t;
         float w = 1.0/(1.0+1.15*d2/(radius*radius));
+        if (confidence <= 0.0) continue;
         vec3 src = colorAt(at);
         light += src*src*(w*w*confidence);
         float wide = 1.0-smoothstep(0.14,1.0,t/reach);
@@ -249,14 +253,17 @@ vec4 relink_filter(ivec2 pixel) {
     vec3 base = colorAt(at);
     vec4 reflected = vec4(0.0);
     float shadow = 0.0;
+    bool composite = mode == 0 || mode == 3 || mode == 8;
+    bool wantShadow = composite || mode == 7;
+    // Keep diagnostic views from paying for effects they never display.
     if (fade > 0.0) {
-        reflected = reflection(P,N,base,size,phase)*fade;
-        shadow = contactShadow(P,N,size,seed)*fade;
+        if (composite || mode == 5) reflected = reflection(P,N,base,size,phase)*fade;
+        if (wantShadow && scene.r.w > 0.0) shadow = contactShadow(P,N,size,seed)*fade;
     }
     if (mode == 5) return vec4(reflected.rgb*0.5,0.0);
 #ifdef RELINK_RAY_QUERY
     bool rtPixel = scene.sun.w<0.5 || mode!=0 || at.x>=size.x/2;
-    if (rtPixel && fade>0.0 && P.z<7400.0) {
+    if (wantShadow && rtPixel && fade>0.0 && P.z<7400.0) {
         float occluded = rayShadow(P,N,keyLight(),seed,phase);
         shadow = max(shadow,occluded*clamp(scene.t.z,0.0,1.0)*(1.0-smoothstep(4300.0,7400.0,P.z)));
     }
@@ -270,13 +277,19 @@ vec4 relink_filter(ivec2 pixel) {
     if (mode == 7) return vec4(0.0,0.0,0.0,shadow);
     int dirs = scene.q.y < 0.5 ? 5 : (scene.q.y < 1.5 ? 8 : 12);
     int steps = scene.q.y < 0.5 ? 4 : (scene.q.y < 1.5 ? 6 : 8);
-    int wideSteps = scene.p.x>0.0 && outer>rPixels ? int(scene.q.y)+2 : 0;
+    bool needBounce = scene.p.x>0.0 && mode!=2 && mode!=6 && (mode!=8 || at.x>=size.x/2);
+    // Preserve the same angular phases and contact spacing in AO-only pixels.
+    int wideSteps = needBounce && outer>rPixels ? int(scene.q.y)+2 : 0;
     float angle = 6.2831853/float(dirs);
     vec2 turn = vec2(cos(angle),sin(angle));
     vec2 axis = vec2(cos(angle*seed),sin(angle*seed));
     vec3 light = vec3(0.0);
     float obscurance = 0.0;
-    if (fade > 0.0 && (scene.p.x > 0.0 || useAO)) {
+    bool needScreen = mode!=6 && (needBounce || useAO);
+#ifdef RELINK_RAY_QUERY
+    if (rtPixel && scene.s.y>=1.0) needScreen = false;
+#endif
+    if (fade>0.0 && needScreen) {
         for (int i=0; i<dirs; ++i) {
             float horizon = 0.032, closeAO = 0.0, wideAO = 0.0;
             phase = fract(phase+0.61803399);
@@ -304,7 +317,7 @@ vec4 relink_filter(ivec2 pixel) {
                     closeAO = max(closeAO,angular*max(0.0,1.0-8.0*u));
                     wideAO = max(wideAO,angular*max(0.0,1.0-u));
                 }
-                if (d2 > radius*radius || scene.p.x <= 0.0) continue;
+                if (!needBounce || d2 > radius*radius || cosine <= horizon) continue;
                 float delta = max(cosine-horizon,0.0);
                 horizon = max(cosine,horizon);
                 if (delta < 0.002) continue;
@@ -325,7 +338,7 @@ vec4 relink_filter(ivec2 pixel) {
     obscurance *= fade/float(dirs);
     vec3 rtLight = vec3(0.0);
 #ifdef RELINK_RAY_QUERY
-    if (rtPixel && fade > 0.0 && (scene.s.y > 0.0 || mode == 6)) {
+    if (rtPixel && fade > 0.0 && ((scene.s.y > 0.0 && (needBounce || useAO)) || mode == 6)) {
         float rtAO = 0.0;
         // Shift the sampling sequence between 4x4 blocks. Avoid feeding the
         // horizon sampler's correlated azimuth and radial jitter to the rays.

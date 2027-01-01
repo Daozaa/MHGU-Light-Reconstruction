@@ -7,23 +7,31 @@ import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 HERE = Path(__file__).resolve().parent
-STEM = "MHGUXX_Light_Reconstruction_v0.6.1"
+STEM = "MHGUXX_Light_Reconstruction_v0.7.0"
 MOD = "runtime_mods/diffuse-gi"
-FILES = ("mod.ini", "main.lua", "shaders/scene.normal.glsl", "shaders/scene.half.glsl",
+FILES = ("mod.ini", "main.lua", "settings_groups.ini", "shaders/scene.normal.glsl", "shaders/scene.half.glsl",
          "shaders/scene.mix.glsl", "shaders/scene.post.glsl")
 HOST = (
     "docs/RUNTIME-MOD-SHADERS.md",
-    "runtime/camera_jitter.h",
-    "runtime/hle/camera_jitter.c",
+    "Makefile",
+    "docs/SCENE-NR-033.md",
+    "runtime/nvn/scene_pass.h",
+    "runtime/nvn/vulkan/exec.c",
+    "runtime/nvn/vulkan/device.c",
+    "runtime/nvn/vulkan/vk.h",
+    "runtime/nvn/vulkan/fsr.c",
+    "runtime/nvn/vulkan/scene_nr.h",
+    "runtime/runtime_mod.c",
+    "runtime/runtime_mod_lua.c",
     "runtime/nvn/vulkan/mod_shaders.c",
     "runtime/nvn/vulkan/mod_shaders.h",
     "runtime/nvn/vulkan/scene_filter.h",
     "runtime/runtime_render_hooks.h",
-    "tests/mod-shaders/first/shaders/scene.post.glsl",
+    "tests/mod-shaders/first/shaders/scene.half.glsl",
     "tests/test_mod_shaders.c",
     "tests/test_runtime_mod.c",
 )
-BASE = "66b471243f5aa8e4952989712caa118865f586ed"
+BASE = "a39aa2c580d9a593076ceeb20363c34d21bc59bd"
 
 
 def archive(path, entries):
@@ -50,7 +58,7 @@ def get_host_patch(repo):
         git("add", "--", *HOST)
         actual = git("diff", "--cached", "--name-only", BASE).decode().splitlines()
         if set(actual) != set(HOST):
-            raise ValueError("The Relink checkout does not have the complete scene post change")
+            raise ValueError("The Relink checkout does not have the complete scene filter + NR changes")
         git("diff", "--cached", "--check", BASE)
         patch = git("diff", "--cached", "--binary", BASE)
         git("read-tree", BASE)
@@ -71,6 +79,11 @@ def main():
 
     docs = {name: (HERE / name).read_bytes() for name in ("README.md", "LICENSE")}
     mod = {name: (HERE / MOD / name).read_bytes() for name in FILES}
+    groups = mod["settings_groups.ini"].decode("utf-8").splitlines()
+    ids = [item.strip() for line in groups if line for item in line.split("|", 1)[1].split(",")]
+    expected = {f"scene_{i}" for i in range(35) if i != 5} | {"nr_status"}
+    if len(ids) != len(expected) or set(ids) != expected:
+        raise ValueError("F1 group membership missing or duplicated")
     archive(args.dist / f"{STEM}_RuntimeMod.zip",
             {f"diffuse-gi/{name}": data for name, data in {**mod, **docs}.items()})
     if args.repo is None:
@@ -78,6 +91,8 @@ def main():
 
     repo = args.repo.resolve()
     patch = get_host_patch(repo)
+    if (repo / "obj/scene_nr.id").read_text().strip() != "1":
+        raise ValueError("Rebuild the Win64 host with SCENE_NR=033")
     (HERE / "host.patch").write_bytes(patch)
     upstream = {
         "LICENSE-RELINK": (repo / "LICENSE").read_bytes(),
@@ -85,6 +100,8 @@ def main():
             b"MEKCCK; see LICENSE.", b"MEKCCK; see LICENSE-RELINK.", 1
         ),
     }
+    for name, data in upstream.items():
+        (HERE / name).write_bytes(data)
     archive(args.dist / f"{STEM}_Upgrade_Win64.zip", {
         "mhguxx-relink.exe": (repo / "build/mhguxx-relink.exe").read_bytes(),
         "licenses/Light-Reconstruction-Relink-LICENSE.txt": upstream["LICENSE-RELINK"],
