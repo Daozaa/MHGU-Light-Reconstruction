@@ -179,8 +179,9 @@ float rayShadow(vec3 P, vec3 N, vec3 L, float seed, float phase) {
 // Trace a jittered sample in each stratum towards the world-space key.
 // Erode contrast in lit air and keep the volume behind occluders cool.
 vec3 volumeLight(vec3 P, vec3 base, float phase) {
-    float strength = clamp(scene.up.w,0.0,1.5)*(1.0-0.80*smoothstep(4500.0,11000.0,P.z));
-    if (strength<=0.0 || P.z<170.0) return vec3(0.0);
+    float strength = clamp(scene.up.w,0.0,1.5)
+        *smoothstep(160.0,520.0,P.z)*(1.0-smoothstep(5300.0,14500.0,P.z));
+    if (strength<=0.0) return vec3(0.0);
     vec3 L = keyLight();
     vec3 dir = normalize(P);
     float end = min(length(P),4200.0);
@@ -381,6 +382,9 @@ vec4 relink_filter(ivec2 pixel) {
 #ifdef RELINK_ENVIRONMENT
     float cover = 0.0;
     vec3 cached = vec3(0);
+#ifdef RELINK_BAKED_PROBES
+    float bakedSkyContrast = 0.0;
+#endif
     bool envOn = localLight() && (wantShadow || mode == 1);
     if (envOn) {
         vec3 L = keyLight();
@@ -388,20 +392,24 @@ vec4 relink_filter(ivec2 pixel) {
 #ifdef RELINK_BAKED_PROBES
         vec4 terrain;
         vec3 moment;
-        float w = terrainLight(P,N,terrain,moment)*fade;
+        // Baked lighting has its own world-space reach. The screen-space
+        // AO radius should not decide where static sky lighting stops.
+        float terrainFade = (1.0-smoothstep(4200.0,9800.0,P.z))*fitted.w;
+        float w = terrainFade > 0.0 ? terrainLight(P,N,terrain,moment)*terrainFade : 0.0;
         if (w > 0.0) {
-            // The first moment encodes blocked directions. Keep local contact
-            // shadows and AO distinct, and never count the same occluder twice.
-            float blocked = clamp(1.0-terrain.a,0.0,1.0);
-            float key = clamp(0.32*blocked+1.55*dot(moment,viewToWorld(L)),0.0,1.0);
+            float skyVisibility = clamp(terrain.a,0.0,1.0);
+            float skyExposure = smoothstep(0.30,0.96,skyVisibility);
             float occlusion = w*env.key.w;
-            cover = max(cover,blocked*occlusion);
-            shadow = max(shadow,key*occlusion*0.72*smoothstep(-0.1,0.60,dot(N,L)));
+            // A covered surface loses part of its ambient light. Open sky
+            // also adds light, so an open village still responds to baking.
+            bakedSkyContrast = (skyExposure-0.53)*occlusion;
+            float key = clamp(0.27*(1.0-skyVisibility)+1.75*dot(moment,viewToWorld(L)),0.0,1.0);
+            shadow = max(shadow,key*occlusion*0.84*smoothstep(-0.1,0.60,dot(N,L)));
             if (mode != 7 && scene.p.x > 0.0) {
                 vec3 radiance = max(vec3(0),mix(vec3(dot(terrain.rgb,Y)),terrain.rgb,scene.p.z));
-                float gain = w*scene.p.x*(atNight() ? 0.080 : 0.126);
                 vec3 diffuse = radiance*sqrt(base)*mix(skyTint(),keyTint(),0.42);
-                cached += min(vec3(0.065),diffuse*gain*(0.60+0.40*terrain.a));
+                float gain = w*scene.p.x*mix(0.38,1.0,skyExposure)*(atNight() ? 0.125 : 0.228);
+                cached += min(vec3(0.082),diffuse*gain);
             }
         }
 #endif
@@ -526,6 +534,18 @@ vec4 relink_filter(ivec2 pixel) {
         float sky = env.light.y*fade*openness*shade*(0.32+0.68*upness)*(1.0-ao);
         incident += skyTint()*sqrt(base)*(sky*0.117)*(atNight() ? 0.57 : 1.0);
         incident -= base*(0.115*cover);
+#ifdef RELINK_BAKED_PROBES
+        if (bakedSkyContrast != 0.0) {
+            float dayScale = atNight() ? 0.52 : 1.0;
+            float irradiance = min(env.light.y,1.5)*(0.50+0.50*upness)*(1.0-0.70*ao);
+            float headroom = 1.0-smoothstep(0.32,0.92,lum);
+            vec3 openSky = skyTint()*reflectance*(max(bakedSkyContrast,0.0)*0.36*dayScale*headroom);
+            // Preserve the darkest texels and soften shade already represented
+            // by the live probes. Keep the game's paint and contact shadow detail.
+            vec3 terrainShade = base*(max(-bakedSkyContrast,0.0)*0.62*(1.0-0.50*cover));
+            incident += irradiance*(openSky-terrainShade);
+        }
+#endif
         float scale = 1.0;
 #ifdef RELINK_RAY_QUERY
         if (rtPixel) scale = 1.0-smoothstep(0.0,0.30,scene.up.w)*0.72;

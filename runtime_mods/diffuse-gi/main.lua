@@ -97,7 +97,7 @@ local views = {'合成','仅间接光','仅遮蔽','左原图 · 右合成','表
 if type(rm.scene_bake_status) == 'function' and type(rm.scene_bake_refresh) == 'function' then
     rm.setting_bool { id='scene_43', label='异步烘焙地图探针', default=true,
         help='进入区域时在后台计算或加载地图光照，先更新镜头附近。关闭后仅使用实时探针。' }
-    slider(44,'烘焙光照强度',0.85,0,1,0.05,'控制静态天空遮挡和反弹光。设为 0 暂停地图烘焙，保留磁盘缓存。')
+    slider(44,'烘焙光照强度',0.85,0,1,0.05,'控制烘焙天光、地形遮挡与反弹光。开阔处获得天空补光，遮蔽处减少天光。设为 0 暂停烘焙。')
     local function enabled()
         return rm.config_get_bool('scene_enabled') and rm.config_get_bool('scene_43')
             and rm.config_get_float('scene_44') > 0 and rm.config_get_choice('scene_35') ~= '关闭'
@@ -137,4 +137,4 @@ rm.setting_bool { id='scene_25', label='GI 左右对比', default=false,
     help='合成模式下左侧关 GI，右侧开 GI。两侧使用相同的主光、AO、反射与雾效。优先于 RTX 左右对比。' }
 rm.setting_bool { id='scene_22', label='RTX 左右对比', default=false,
     help='请先开启 RTX 并选择合成。左侧为常规光照，右侧为 RTX，同帧对比。' }
-rm.log('info', 'Light Reconstruction 0.9.0 controls ready. Vulkan / MSAA off.')
+rm.log('info', 'Light Reconstruction 0.9.2 controls ready. Vulkan / MSAA off.')

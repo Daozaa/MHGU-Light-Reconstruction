@@ -7,11 +7,11 @@ import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 HERE = Path(__file__).resolve().parent
-STEM = "MHGUXX_Light_Reconstruction_v0.9.0"
+STEM = "MHGUXX_Light_Reconstruction_v0.9.2"
 MOD = "runtime_mods/diffuse-gi"
 FILES = ("mod.ini", "main.lua", "settings_groups.ini", "shaders/scene.normal.glsl", "shaders/scene.half.glsl",
          "shaders/scene.mix.glsl", "shaders/scene.post.glsl", "shaders/scene.environment.glsl",
-         "shaders/scene.probes.glsl", "shaders/6451e52f4661b1b0.frag.env.glsl",
+         "shaders/scene.air.glsl", "shaders/scene.probes.glsl", "shaders/6451e52f4661b1b0.frag.env.glsl",
          "shaders/2857ac32c348457a.frag.env.glsl", "shaders/b565c7c201acd604.frag.env.glsl")
 HOST = (
     "docs/RUNTIME-MOD-SHADERS.md",
@@ -41,6 +41,7 @@ HOST = (
     "tests/mod-shaders/first/shaders/scene.half.glsl",
     "tests/mod-shaders/first/shaders/scene.environment.glsl",
     "tests/mod-shaders/first/shaders/scene.probes.glsl",
+    "tests/mod-shaders/first/shaders/scene.air.glsl",
     "tests/mod-shaders/first/shaders/0011223344556679.frag.env.glsl",
     "tests/test_mod_shaders.c",
     "tests/test_runtime_mod.c",

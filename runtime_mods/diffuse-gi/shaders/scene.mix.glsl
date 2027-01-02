@@ -36,28 +36,18 @@ float detailAt(ivec2 p, ivec2 limit, float depth, float nz, float lum) {
     return total/weight;
 }
 
-// Use the same optical depth for the scene and its distant background.
-// Beyond the local lighting range the transmittance converges monotonically,
-// including sky geometry drawn at the far plane.
+// The early composite is also a fallback on older hosts or when late air
+// cannot be compiled. Both paths use the same extinction curve.
 vec3 atmosphere(vec3 color, float z, vec3 dir) {
+    if (scene.s.x <= 0.0) return color;
+    float distance = z/max(dir.z,0.12);
 #ifdef RELINK_ENVIRONMENT
     if (localLight()) {
-        float height = dot(dir,scene.up.xyz);
-        float horizon = 1.0-smoothstep(0.03,0.52,abs(height));
-        float mist = canopy();
-        float density = (1.0+1.18*mist)*mix(0.70,1.22,horizon);
-        float range = max(z-475.0,0.0)*density/3650.0;
-        float fog = scene.s.x*(1.0-exp2(-range))*(1.17+0.65*mist);
-        // Distant sky receives less extinction than terrain. No discontinuity
-        // at the far-lighting cut, where we stop evaluating material detail.
-        fog *= 1.0-0.65*smoothstep(10500.0,30000.0,z);
-        float sun = pow(max(0.0,dot(dir,zoneSun(worldToView(env.key.xyz)))),6.0);
-        vec3 tint = mix(hazeTint(),keyTint()*0.86,0.34*sun);
-        if (scene.t.x>=1.5 && scene.t.x<2.5) tint *= vec3(1.22,0.79,0.66);
-        return mix(color,tint/2.1,clamp(fog,0.0,0.55));
+        vec4 air = environmentAir(distance,dir);
+        return color*(1.0-air.a)+air.rgb;
     }
 #endif
-    float opticalDepth = max(0.0,z-820.0)/4350.0;
+    float opticalDepth = max(0.0,distance-820.0)/4350.0;
     float air = clamp(scene.s.x,0.0,0.35)*(1.0-exp2(-opticalDepth));
     bool dusk = scene.t.x>=1.5 && scene.t.x<2.5;
     vec3 haze = dusk ? vec3(0.94,0.55,0.43) : vec3(0.64,0.75,0.86);
@@ -161,7 +151,8 @@ vec3 relight(ivec2 p, ivec2 limit, float depth, float nz, vec4 fit, vec3 indirec
     float headroom = 1.0-smoothstep(0.52,1.08,peak);
     c = base+min(delta,vec3(0.0))+max(delta,vec3(0.0))*headroom/(1.0+1.35*extra);
 
-    return atmosphere(c/2.1,z,-V);
+    float localLightWeight = 1.0-smoothstep(10000.0,18000.0,z);
+    return atmosphere(mix(original,c/2.1,localLightWeight),z,-V);
 }
 
 void accumulateTap(ivec2 at, ivec2 tap, ivec2 p, float z, float nz, float sigma, vec2 slope,

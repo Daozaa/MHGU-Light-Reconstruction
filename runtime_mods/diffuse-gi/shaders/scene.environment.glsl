@@ -88,3 +88,23 @@ float terrainLight(vec3 P, vec3 N, out vec4 light, out vec3 moment) {
     return weight*dir.a*env.bakeCtrl.x;
 }
 #endif
+
+// Continuous optical depth in world units. Elevation controls the density
+// toward the horizon, so even far sky converges to a finite contribution.
+vec4 environmentAir(float distance, vec3 dir) {
+    float amount = max(scene.s.x,0.0);
+    if (amount <= 0.0) return vec4(0.0);
+    float elevation = abs(dot(dir,scene.up.xyz));
+    float horizon = 1.0-smoothstep(0.04,0.60,elevation);
+    float canopyDensity = canopy();
+    float range = max(distance-140.0,0.0);
+    float opticalDepth = range*(1.0+0.82*canopyDensity)*mix(0.52,1.23,horizon)/4300.0;
+    float transmittanceLoss = (1.0-exp2(-opticalDepth))*smoothstep(0.0,380.0,range);
+    float opacity = min(0.54,amount*transmittanceLoss*mix(0.68,1.47,horizon)*(1.0+0.25*canopyDensity));
+    vec3 L = zoneSun(worldToView(env.key.xyz));
+    float alignment = max(0.0,dot(dir,L));
+    float l3 = alignment*alignment*alignment;
+    vec3 tint = mix(hazeTint(),keyTint()*0.86,0.28*l3*l3);
+    if (scene.t.x>=1.5 && scene.t.x<2.5) tint *= vec3(1.22,0.79,0.66);
+    return vec4(tint*opacity/2.1,opacity);
+}

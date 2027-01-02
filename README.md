@@ -1,4 +1,4 @@
-# 光线重构 · Light Reconstruction 0.9.0
+# 光线重构 · Light Reconstruction 0.9.2
 
 适用于 MHGU 1.4.0 和 Windows x64 版 MHGUXX-Relink。使用 Vulkan 并关闭 MSAA。无需 Forge 或命令行。硬件光追、景深和 DLSS 5 默认关闭。
 
@@ -6,10 +6,22 @@
 
 退出游戏。先保留原来的 EXE。旧版光照设置沿用，新选项默认跟随地图。
 
-- **首次使用或从 0.8.0 及更早版本升级**　将文件名以 `Upgrade_Win64.zip` 结尾的升级包解压到含有 `mhguxx-relink.exe` 的游戏根目录。它已包含模组和配套的 Scene FX 10 宿主，适配 Windows 1.1-preview 游戏库（4b4d1775f21a89dc）。其他游戏库或有额外自定义功能的启动器请先在副本测试。个人本地整合包已包含升级包内容和对应的 NR 组件，二选一。
-- **已使用 Scene FX 10**　只需把 `RuntimeMod.zip` 解压到 `runtime_mods`。最终路径为 `runtime_mods/diffuse-gi/mod.ini`。Scene FX 9 只能使用 0.8 的动态探针，Scene FX 8 只保留原有光照。旧宿主不会显示地图烘焙菜单。
+- **首次使用或从 0.9.1 及更早版本升级**　将文件名以 `Upgrade_Win64.zip` 结尾的升级包解压到含有 `mhguxx-relink.exe` 的游戏根目录。它已包含模组和配套的 Scene FX 11 宿主，适配 Windows 1.1-preview 游戏库（4b4d1775f21a89dc）。其他游戏库或有额外自定义功能的启动器请先在副本测试。个人本地整合包已包含升级包内容和对应的 NR 组件，二选一。
+- **已使用 Scene FX 11**　只需把 `RuntimeMod.zip` 解压到 `runtime_mods`。最终路径为 `runtime_mods/diffuse-gi/mod.ini`。Scene FX 9 只能使用 0.8 的动态探针，Scene FX 8 只保留原有光照。旧宿主不会显示地图烘焙菜单。
 - **确认生效**　正常启动游戏，进入 F1 → 模组 → Runtime-Mod → 光线重构 → 设置 → 地图光照探针烘焙。若曾停用模组，请先在 F1 启用后重启。设置实时预览，Ctrl+S 保存。卸载时移除 diffuse-gi 并还原原 EXE。升级包不含存档、启用列表或玩家配置。
 - **神经渲染**　公开包不包含专有 DLL。已单独装好的组件可继续使用。详细要求见下文。
+
+## 0.9.2 空气透视过渡
+
+空气透视在场景最后一批地形、树叶与半透明物体绘制之后合成，并使用完成后的场景深度。旧版会先给已绘制的图层加雾，随后绘制的地形可能露出一道没有雾的边。新版让近处从清晰逐渐过渡到远处雾色，远景也不会因为超过局部光照距离而变回清晰。RTX 体积光随距离渐出。环境遮蔽、反射与景深仍保留原有的透明层顺序。
+
+完整修复需要升级包中的 Scene FX 11。保留原有设置、存档和探针缓存。用 2560×1600 Vulkan 在古代林 4 区复现并修复树后断层，在 6 区走动和转镜测试远景，在结云浴场测试水面和 F1 开关。
+
+## 0.9.1 烘焙光照调整
+
+兼容 0.9.0 的 Scene FX 10 宿主和现有地图缓存，从 0.9.0 更新时只需覆盖纯 Mod 包。烘焙的天空可见度现在直接参与天空补光。开阔地获得额外天光，遮挡处保留明暗层次。夜间减弱补光，并限制亮部的增量。动态探针、AO 和主光遮挡仍可各自调节。
+
+Windows、Vulkan、RTX 5070 Ti Laptop、2560×1600、关闭 RTX、景深和神经渲染。古代林 2 区同机位 F1 开启、关闭、再开启烘焙时，滤镜 GPU 耗时中位数分别为 3.462、3.465、3.463 毫秒，每组 16 帧。另测贝尔纳村与古代林 6 区夜间。计时仅涵盖场景滤镜。
 
 ## 0.9.0 地图光照探针烘焙
 
@@ -235,7 +247,7 @@ Relink 宿主及其补丁沿用上游木兰宽松许可证第 2 版（MulanPSL-2
 ## 本地开发
 
 - 源码包的 `host.patch` 包含透明绘制顺序、场景环境与探针接口、材质绘制参数以及可选的 Win64 神经渲染后端，基于 MHRelink/MHGUXX-Relink 提交 `a39aa2c580d9a593076ceeb20363c34d21bc59bd`。用 git -c core.autocrlf=false 检出并执行 `git apply host.patch`。构建游戏库标识须与现有游戏库一致。
-- 按上游配置 MSYS2 UCRT64、Clang、Rust 和依赖。构建宿主可运行 `make -j16 SDL3=system SCENE_NR=033 VERSION=1.1-preview.scene-fx.10 build/mhguxx-relink.exe`。验证命令为 `make SDL3=system SCENE_NR=033 test-native-abi test-mod-shaders test-runtime-mod test-settings-panel`。运行 `python package.py --dist <目录>` 生成纯模组包。附上 `--repo <已构建的宿主仓库> --qa <回归脚本>` 可同时打包宿主升级与完整源码。
+- 按上游配置 MSYS2 UCRT64、Clang、Rust 和依赖。构建宿主可运行 `make -j16 SDL3=system SCENE_NR=033 VERSION=1.1-preview.scene-fx.11 build/mhguxx-relink.exe`。验证命令为 `make SDL3=system SCENE_NR=033 test-native-abi test-mod-shaders test-runtime-mod test-settings-panel`。运行 `python package.py --dist <目录>` 生成纯模组包。附上 `--repo <已构建的宿主仓库> --qa <回归脚本>` 可同时打包宿主升级与完整源码。
 - `runtime_mods/diffuse-gi/main.lua` 管理默认值，着色器在 `shaders` 下。修改文件后重启，保存后的设置在模组目录的 `config.ini`。
 - 固定机位下加上 `--profile --profile-pairs 12` 可请求 12 组双帧 GPU 计时，脚本输出实收帧数、中位数和范围。用 `--opaque-toggle` 在可见水面等透明物体的场景检查 F1 关闭与重新开启期间的通道切换。
 - 默认配置可用于关闭景深的对照。用 `--config scene_26=自动` 测试自动对焦，或用 `--config scene_26=手动 --config scene_27=2100` 测试手动对焦。开启景深后可用 `--invalid-post` 验证故障回退。`--config scene_30=开启 --neural on` 验证模型推理。移除可选组件的隔离副本用 `--neural fallback`。`--f1` 按 Windows 默认菜单顺序截图，`--talk` 用于村口预设站位。请分开测试。

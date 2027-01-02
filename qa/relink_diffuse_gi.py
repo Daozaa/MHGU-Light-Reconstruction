@@ -106,6 +106,8 @@ rm.event('host.frame',function()
 end)
 """
             lua.write_text(source, encoding="utf-8")
+        if a.invalid_air:
+            (target / "shaders" / "scene.air.glsl").write_text("invalid;\n")
         if a.invalid_probes:
             (target / "shaders" / "scene.probes.glsl").write_text("invalid;\n")
         if a.invalid or a.invalid_normal or a.invalid_post:
@@ -122,7 +124,7 @@ end)
                MHGU_PAD="__script_only_controller__", MHGU_HIDDEN="1", MHGU_NO_AUDIO="1",
                MHGU_LDN_SERVER="Off", MHGU_WINDOW=a.size, MHGU_RENDER=a.size, MHGU_MSAA=str(a.msaa),
                MHGU_NO_PREWARM="1", MHGU_QUICKHUNT=a.scene, MHGU_SYNC_SHADERS="1", MHGU_VK_STATS="1")
-    if a.trace or a.walk_hub or a.opaque_toggle:
+    if a.trace or a.walk_hub or a.opaque_toggle or a.expect_late_air:
         env["MHGU_SCENE_FILTER_TRACE"] = "1"
     if a.camera_log:
         env["MHGU_SCENE_CAMERA_LOG"] = "1"
@@ -209,6 +211,20 @@ end)
                     assert not states or states[-1] == "off", states
                 else:
                     assert states and states[-1] == a.expect_bake, states
+            if a.expect_late_air:
+                text = read()
+                assert "scene filter applied" in text and "scene filter unavailable" not in text
+                combined = text.split("saved shots/scene.png")[-2].split("[prompts] context:")[-1]
+                draws = {int(f) for f in re.findall(r"\[scene-trace\] applied f=(\d+) .*?early=1", combined)}
+                fog = [int(f) for f in re.findall(r"\[scene-trace\] atmosphere f=(\d+) ", combined)]
+                if a.expect_late_air == "on":
+                    assert len(fog) == len(set(fog)) and len(fog) >= 20
+                    assert set(fog) == draws, (draws-set(fog), set(fog)-draws)
+                    print(f"Late atmosphere on {len(fog)} world frames")
+                else:
+                    assert draws and not fog
+                    failed = "late atmosphere unavailable, using the scene composite" in text
+                    assert failed == (a.expect_late_air == "fallback")
             if a.expect_zone:
                 zone = "environment " + a.expect_zone.replace(",", " ")
                 assert zone in read(), zone
@@ -418,6 +434,8 @@ if __name__ == "__main__":
     p.add_argument("--visit", choices=("hub","bherna"))
     p.add_argument("--walk-hub", action="store_true")
     p.add_argument("--talk", action="store_true", help="Capture village dialogue from the Bherna reference position")
+    p.add_argument("--expect-late-air", choices=("on", "off", "fallback"))
+    p.add_argument("--invalid-air", action="store_true", help="Test the early composite fallback on Scene FX 11")
     p.add_argument("--bake-cache", type=Path, help="Seed the test directory with baked .lrp files")
     p.add_argument("--expect-bake", choices=("baked", "hit", "off", "failed", "absent", "volatile"))
     p.add_argument("--bake-toggle", action="store_true", help="Profile the same scene with F1 baking on/off/on")

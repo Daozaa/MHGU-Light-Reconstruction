@@ -1,5 +1,5 @@
 diff --git a/Makefile b/Makefile
-index a14c6e6..aee9809 100644
+index a14c6e6b..aee9809c 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -898,6 +898,16 @@ test-gu-content: tests/test_gu_content.c $(O)/rt/gu_content.o $(O)/test-interp.o
@@ -20,10 +20,10 @@ index a14c6e6..aee9809 100644
  	@mkdir -p $(dir $@)
  	$(CC) $(RTFLAGS) -c $< -o $@
 diff --git a/docs/RUNTIME-MOD-SHADERS.md b/docs/RUNTIME-MOD-SHADERS.md
-index da41c25..fafe5a3 100644
+index da41c254..ba91af83 100644
 --- a/docs/RUNTIME-MOD-SHADERS.md
 +++ b/docs/RUNTIME-MOD-SHADERS.md
-@@ -163,3 +163,95 @@ Use the `gpuprof` control command for GPU measurements. Restart after changing s
+@@ -163,3 +163,116 @@ Use the `gpuprof` control command for GPU measurements. Restart after changing s
    同场叠加 Lua `rm.shader_patch(1, 0x7af34100, ...)` 时三者的 `applied` / `mod script patch` 日志均出现、无 shader 错误。
    证据：`evidence/p2/run195-pr45-merge.txt`、`run195-pr45-after.png`、`run195-pr45-replace.png`、`run195-pr45-merge.log.txt`。
  - 注意：pass 012 是最终合成着色器，因此修改它也会影响 HUD/菜单颜色（截图中 HUD 同样变色）；这是所选 shader 的作用域。其他 pass 的 shader 请按 `dump` 的 `shader-id` 选择。
@@ -119,9 +119,30 @@ index da41c25..fafe5a3 100644
 +For cancellation and publication use tests/test_probe_worker.c with both
 +probe_bake.c and probe_worker.c, zlib and pthreads. Run with ROMFS as the only
 +argument from a fresh, writable test directory. This test writes its own cache.
++
++### Late atmosphere (optional)
++
++A scene filter may supply scene.air.glsl with the relink_filter entry
++point. Return premultiplied scattering RGB and use alpha for the fraction
++of light extinguished. The host blends this into the completed world
++color without reading that color or replacing its alpha. The stage
++samples sceneDepth and can use the existing environment block. It uses
++the same scene constants as the main composite. A shader must preserve
++the unprocessed half in mode 3.
++
++For a filter that runs before transparent geometry, late atmosphere
++waits for the world pass to hand off to the stock color-only pass. This
++lets covered surfaces and later depth writes share the same distance
++extinction. The original lighting, ray queries, neural stage and focus
++blur keep their existing order. Atmosphere is only requested for the
++normal composite and the original-versus-lit view when scene_12 is
++positive. When the optional stage is ready the host passes zero in
++scene.s.x to scene.mix.glsl, and the atmospheric strength to scene.air.glsl.
++Existing filters and optional shader compile failure retain their
++original composite path.
 diff --git a/docs/SCENE-NR-033.md b/docs/SCENE-NR-033.md
 new file mode 100644
-index 0000000..2a9a702
+index 00000000..2a9a7022
 --- /dev/null
 +++ b/docs/SCENE-NR-033.md
 @@ -0,0 +1,33 @@
@@ -159,7 +180,7 @@ index 0000000..2a9a702
 +components, -2 for unsupported device, -3 for runtime failure and -4 for
 +unsupported colour. Check the requested controls as well as the last status.
 diff --git a/runtime/camera_jitter.h b/runtime/camera_jitter.h
-index 8f5fa9b..87cd8c6 100644
+index 8f5fa9b9..87cd8c66 100644
 --- a/runtime/camera_jitter.h
 +++ b/runtime/camera_jitter.h
 @@ -14,6 +14,8 @@ typedef struct {
@@ -172,7 +193,7 @@ index 8f5fa9b..87cd8c6 100644
  
  void camjit_init(void);  // hooks (only with [Upscaler] FSR = On)
 diff --git a/runtime/hle/camera_jitter.c b/runtime/hle/camera_jitter.c
-index adbd64c..bd4f318 100644
+index adbd64c5..bd4f3183 100644
 --- a/runtime/hle/camera_jitter.c
 +++ b/runtime/hle/camera_jitter.c
 @@ -144,6 +144,32 @@ static void lookat_at(Cpu *c, uint32_t fn) {
@@ -217,7 +238,7 @@ index adbd64c..bd4f318 100644
      r->gpu8 = m[8] - 2.0f * jx / (float)g_rw;
      r->gpu9 = m[9] + 2.0f * jy / (float)g_rh;
 diff --git a/runtime/nvn/scene_pass.h b/runtime/nvn/scene_pass.h
-index 5c21875..c1099c8 100644
+index 5c21875f..c1099c86 100644
 --- a/runtime/nvn/scene_pass.h
 +++ b/runtime/nvn/scene_pass.h
 @@ -9,7 +9,7 @@ typedef struct {
@@ -250,7 +271,7 @@ index 5c21875..c1099c8 100644
  // transition to a colour-only post pass also closes the opaque scene.
  // Target switches sharing depth and attachment feedback are continuations.
 diff --git a/runtime/nvn/vulkan/device.c b/runtime/nvn/vulkan/device.c
-index d64cc5b..e371dd9 100644
+index d64cc5b3..e371dd99 100644
 --- a/runtime/nvn/vulkan/device.c
 +++ b/runtime/nvn/vulkan/device.c
 @@ -20,6 +20,7 @@
@@ -345,7 +366,7 @@ index d64cc5b..e371dd9 100644
      runtime_mods_shutdown();  // (close Lua states, clear RM hook bits; before the engine modules)
      engine_modules_shutdown();  // (its own atexit handler was registered before this one, so it would never run)
 diff --git a/runtime/nvn/vulkan/exec.c b/runtime/nvn/vulkan/exec.c
-index 6bba6c3..b78d769 100644
+index 6bba6c3e..bc0afc82 100644
 --- a/runtime/nvn/vulkan/exec.c
 +++ b/runtime/nvn/vulkan/exec.c
 @@ -1838,7 +1838,12 @@ static VkImageView scene_color_view, scene_depth_view;
@@ -362,7 +383,7 @@ index 6bba6c3..b78d769 100644
  static VkPipelineLayout pc_layout(void);
  // (MSAA) colour target 0 is a picture 3D models are drawn into (ms_expand). Its picture is copied into the samples
  // only for what tests depth (the models, and the depth clears before them): the menu's 2D draws around them stay
-@@ -1920,15 +1925,15 @@ void vk_end_pass(void) {
+@@ -1920,19 +1925,27 @@ void vk_end_pass(void) {
          ss_forget();
      }
      bool post = st.rt_dirty && st.rt.ncolor == 1 && st.rt.color[0] && !st.rt.depth && !st.ds[0];
@@ -371,11 +392,13 @@ index 6bba6c3..b78d769 100644
 +        scene_filter_ready(filter_pass, scene_resolving, post))) {
 +        if (scene_opaque_end) filter_pass->closed = true;
          gp_mark("  before scene filter");
-         if (scene_filter_draw(pass_color[0], scene_color_image, scene_color_view, scene_depth_view, pass_w, pass_h)) {
+-        if (scene_filter_draw(pass_color[0], scene_color_image, scene_color_view, scene_depth_view, pass_w, pass_h)) {
 -            static int trace_filter = -1;
 -            if (trace_filter < 0) trace_filter = !!getenv("MHGU_SCENE_FILTER_TRACE");
 -            if (trace_filter)
 -                LOG("[scene-trace] applied f=%llu pair=%u writes=%u opaque=%d\n",
++        if (scene_filter_draw(pass_color[0], scene_color_image, scene_color_view, scene_depth_view,
++                              pass_w, pass_h, scene_opaque_end)) {
 +            if (scene_filter_trace_enabled())
 +                LOG("[scene-trace] applied f=%llu pair=%u writes=%u opaque=%d early=%d\n",
                      (unsigned long long)g_present_count, (unsigned)(filter_pass-filter_passes.pair),
@@ -384,7 +407,18 @@ index 6bba6c3..b78d769 100644
              gp_mark("  Runtime Mod scene filter");
              ss_forget();
          }
-@@ -3097,7 +3102,7 @@ static void save_mod_shader_id(const char *src, uint64_t id, int stage, const ch
+     }
++    if (post && !scene_resolving && !scene_opaque_end && filter_pass && filter_pass->closed &&
++        scene_air_finish(pass_color[0], scene_color_image, scene_color_view, scene_depth_view, pass_w, pass_h)) {
++        if (scene_filter_trace_enabled())
++            LOG("[scene-trace] atmosphere f=%llu pair=%u writes=%u\n", (unsigned long long)g_present_count,
++                (unsigned)(filter_pass-filter_passes.pair), filter_pass->writes);
++        ss_forget();
++    }
+ #ifdef MHGU_DUAL_SCREEN
+     if (!g_bottom_hud_on) bottom_hud_discard();  // (turned off during the pass: its draws are never replayed later)
+     else if (bottom_hud_flush(vk_cmd(), pass_rp, pass_color, pass_ncolor, pass_depth, pass_samples, submit_seq + 1))
+@@ -3097,7 +3110,7 @@ static void save_mod_shader_id(const char *src, uint64_t id, int stage, const ch
  }
  
  static bool shader_bindings_compatible(const uint32_t *stock, size_t stock_words,
@@ -393,7 +427,7 @@ index 6bba6c3..b78d769 100644
      VkBindingInfo expected[MAX_BIND], actual[MAX_BIND];
      int expected_count = vk_reflect(stock, stock_words, expected, MAX_BIND);
      int actual_count = vk_reflect(edited, edited_words, actual, MAX_BIND);
-@@ -3105,6 +3110,9 @@ static bool shader_bindings_compatible(const uint32_t *stock, size_t stock_words
+@@ -3105,6 +3118,9 @@ static bool shader_bindings_compatible(const uint32_t *stock, size_t stock_words
      for (int i = 0; i < actual_count; i++) {
          for (int j = 0; j < i; j++)
              if (actual[i].set == actual[j].set && actual[i].binding == actual[j].binding) return false;
@@ -403,7 +437,7 @@ index 6bba6c3..b78d769 100644
          int j = 0;
          while (j < expected_count && (actual[i].set != expected[j].set ||
                 actual[i].binding != expected[j].binding || actual[i].type != expected[j].type)) ++j;
-@@ -3131,7 +3139,7 @@ static uint32_t *compile_modded_shader(const char *stock, int stage, unsigned hd
+@@ -3131,7 +3147,7 @@ static uint32_t *compile_modded_shader(const char *stock, int stage, unsigned hd
          vk_glsl_to_spirv(hdr_source ? hdr_source : source, stage, edit->owner, &edited_words) : NULL;
      free(hdr_source);
      free(source);
@@ -412,7 +446,7 @@ index 6bba6c3..b78d769 100644
      LOG("[shader-mod] %s %016llx.%s %s\n", edit->owner, (unsigned long long)id,
          shader_stage_name(stage), accepted ? "applied" : "rejected, using stock stage");
      if (!accepted) {
-@@ -4932,6 +4940,33 @@ static VkDescriptorSet stage_set(int nbinds, const VkBindingInfo *binds, VkDescr
+@@ -4932,6 +4948,33 @@ static VkDescriptorSet stage_set(int nbinds, const VkBindingInfo *binds, VkDescr
              w[n].pBufferInfo = &bi[n];
          } else if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b->binding == 18) {  // rscale: after the textures (below)
              rs_write = n;
@@ -446,7 +480,7 @@ index 6bba6c3..b78d769 100644
          } else if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b->binding == HDR_PARAMS_BINDING) {  // (hdr.c)
              float hp[HDR_NPARAMS];
              vk_hdr_params(hp);
-@@ -5439,6 +5474,26 @@ static void draw(CmdRec *r, bool indexed) {
+@@ -5439,6 +5482,26 @@ static void draw(CmdRec *r, bool indexed) {
          last_prog = st.program;
      }
      if (st.rt_dirty) vk_end_pass();  // (MSAA: the ending pass marks its targets for resolving before they are read)
@@ -474,7 +508,7 @@ index 6bba6c3..b78d769 100644
      // The next pass continues this very draw, without switching targets.
      scene_resolving = true;
 diff --git a/runtime/nvn/vulkan/fsr.c b/runtime/nvn/vulkan/fsr.c
-index b89fc24..9a9cfcb 100644
+index b89fc240..9a9cfcb7 100644
 --- a/runtime/nvn/vulkan/fsr.c
 +++ b/runtime/nvn/vulkan/fsr.c
 @@ -692,6 +692,19 @@ static void view_proj(const CamRecord *c, double *vp) {
@@ -498,7 +532,7 @@ index b89fc24..9a9cfcb 100644
      const float *m = c->view;
      for (int j = 0; j < 3; j++) e[j] = -(m[12] * m[j * 4] + m[13] * m[j * 4 + 1] + m[14] * m[j * 4 + 2]);
 diff --git a/runtime/nvn/vulkan/mod_shaders.c b/runtime/nvn/vulkan/mod_shaders.c
-index e979738..abf8b33 100644
+index e9797384..690ff07c 100644
 --- a/runtime/nvn/vulkan/mod_shaders.c
 +++ b/runtime/nvn/vulkan/mod_shaders.c
 @@ -27,7 +27,8 @@ static bool rule_name(const char *name, ShaderRule *rule) {
@@ -511,23 +545,25 @@ index e979738..abf8b33 100644
      return rule->edit.after || !strcmp(mode, "replace.glsl");
  }
  
-@@ -77,8 +78,14 @@ static void load_scene_filter(const char *id, const char *dir) {
+@@ -77,8 +78,16 @@ static void load_scene_filter(const char *id, const char *dir) {
      free((void *)filter.mix);
      free((void *)filter.normal);
      free((void *)filter.post);
 +    free((void *)filter.environment);
 +    free((void *)filter.probes);
++    free((void *)filter.air);
 +    static const char marker[] = "#define RELINK_FILTER_OPAQUE 1";
 +    const size_t len = sizeof marker - 1;
 +    bool early = !strncmp(half, marker, len) && (half[len] == '\r' || half[len] == '\n');
      filter = (RmSceneFilter){owner, half, mix, read_source(dir, "scene.normal.glsl"),
 -                            read_source(dir, "scene.post.glsl")};
 +                            read_source(dir, "scene.post.glsl"), early,
-+                            read_source(dir, "scene.environment.glsl"), read_source(dir, "scene.probes.glsl")};
++                            read_source(dir, "scene.environment.glsl"), read_source(dir, "scene.probes.glsl"),
++                            read_source(dir, "scene.air.glsl")};
      rt_log("[shader-mod] %s registered scene filter\n", id);
  }
  
-@@ -93,6 +100,7 @@ void rm_shader_load(const char *id, const char *directory) {
+@@ -93,6 +102,7 @@ void rm_shader_load(const char *id, const char *directory) {
      while ((item = readdir(folder))) {
          ShaderRule rule = {0};
          if (!rule_name(item->d_name, &rule)) continue;
@@ -535,7 +571,7 @@ index e979738..abf8b33 100644
          ShaderRule *slot = NULL;
          for (size_t i = 0; i < n_rules; ++i) {
              if (rules[i].hash == rule.hash && rules[i].stage == rule.stage) {
-@@ -100,6 +108,8 @@ void rm_shader_load(const char *id, const char *directory) {
+@@ -100,6 +110,8 @@ void rm_shader_load(const char *id, const char *directory) {
                  break;
              }
          }
@@ -544,7 +580,7 @@ index e979738..abf8b33 100644
          // If a mod supplies both modes for one stage, replace takes precedence.
          if (slot && !strcmp(slot->edit.owner, id) && !slot->edit.after) continue;
          char *source = read_source(dir, item->d_name);
-@@ -131,7 +141,11 @@ bool rm_shader_enabled(void) { return n_rules > 0; }
+@@ -131,7 +143,11 @@ bool rm_shader_enabled(void) { return n_rules > 0; }
  
  const RmShader *rm_shader_find(int stage, uint64_t hash) {
      for (size_t i = 0; i < n_rules; ++i)
@@ -558,7 +594,7 @@ index e979738..abf8b33 100644
  }
  
 diff --git a/runtime/nvn/vulkan/mod_shaders.h b/runtime/nvn/vulkan/mod_shaders.h
-index e2452dc..ade8aa3 100644
+index e2452dc9..18a0106e 100644
 --- a/runtime/nvn/vulkan/mod_shaders.h
 +++ b/runtime/nvn/vulkan/mod_shaders.h
 @@ -5,7 +5,7 @@
@@ -575,12 +611,12 @@ index e2452dc..ade8aa3 100644
  typedef struct {
      const char *owner, *half, *mix, *normal, *post;
 +    bool opaque;
-+    const char *environment, *probes;
++    const char *environment, *probes, *air;
  } RmSceneFilter;
  const RmSceneFilter *rm_scene_filter(void);
 diff --git a/runtime/nvn/vulkan/probe_bake.c b/runtime/nvn/vulkan/probe_bake.c
 new file mode 100644
-index 0000000..97b405a
+index 00000000..97b405ac
 --- /dev/null
 +++ b/runtime/nvn/vulkan/probe_bake.c
 @@ -0,0 +1,438 @@
@@ -1024,7 +1060,7 @@ index 0000000..97b405a
 +}
 diff --git a/runtime/nvn/vulkan/probe_bake.h b/runtime/nvn/vulkan/probe_bake.h
 new file mode 100644
-index 0000000..4a74c7d
+index 00000000..4a74c7df
 --- /dev/null
 +++ b/runtime/nvn/vulkan/probe_bake.h
 @@ -0,0 +1,30 @@
@@ -1060,7 +1096,7 @@ index 0000000..4a74c7d
 +void lr_shutdown(void);
 diff --git a/runtime/nvn/vulkan/probe_worker.c b/runtime/nvn/vulkan/probe_worker.c
 new file mode 100644
-index 0000000..66411ec
+index 00000000..66411ec2
 --- /dev/null
 +++ b/runtime/nvn/vulkan/probe_worker.c
 @@ -0,0 +1,129 @@
@@ -1195,7 +1231,7 @@ index 0000000..66411ec
 +}
 diff --git a/runtime/nvn/vulkan/scene_baked.h b/runtime/nvn/vulkan/scene_baked.h
 new file mode 100644
-index 0000000..cee6257
+index 00000000..cee62579
 --- /dev/null
 +++ b/runtime/nvn/vulkan/scene_baked.h
 @@ -0,0 +1,99 @@
@@ -1299,10 +1335,18 @@ index 0000000..cee6257
 +    }
 +}
 diff --git a/runtime/nvn/vulkan/scene_filter.h b/runtime/nvn/vulkan/scene_filter.h
-index bc6eac5..4649e41 100644
+index bc6eac59..f0304b5c 100644
 --- a/runtime/nvn/vulkan/scene_filter.h
 +++ b/runtime/nvn/vulkan/scene_filter.h
-@@ -20,7 +20,54 @@ typedef struct {
+@@ -3,6 +3,7 @@
+ #pragma once
+ #include "../../camera_jitter.h"
+ 
++static void gp_mark(const char *label);
+ static VkPipeline fullscreen_pipeline(VkRenderPass rp, VkPipelineLayout layout, VkShaderModule frag, bool composite);
+ 
+ typedef struct {
+@@ -20,23 +21,80 @@ typedef struct {
      uint32_t w, h;
  } SceneTarget;
  
@@ -1357,7 +1401,18 @@ index bc6eac5..4649e41 100644
      bool failed;
      VkDescriptorSetLayout ds;
      VkPipelineLayout layout;
-@@ -31,11 +78,14 @@ static struct {
+-    VkPipeline normal, half, mix[4], post[4];
+-    bool post_failed[4], post_active;
++    VkPipeline normal, half, mix[4], post[4], air[4];
++    struct {
++        VkImage image;
++        uint64_t frame;
++        VkPipeline pipe;
++        SceneConstants args;
++    } final_air;
++    bool post_failed[4], air_failed[4], post_active;
+     VkRenderPass half_rp, mix_rp[4];
+     SceneTarget normals, irradiance, snapshot;
      bool read_color;
  } sf;
  
@@ -1367,12 +1422,15 @@ index bc6eac5..4649e41 100644
  static VkPipeline scene_filter_pipeline(VkRenderPass rp, const char *src, bool composite, bool rt) {
      const RmSceneFilter *rule = rm_scene_filter();
      bool post = src == rule->post;
+-    bool read_color = composite && !post && sf.read_color;
++    bool air = src == rule->air;
 +    bool probe = src == rule->probes;
 +    bool env = sf.environment && !post && src != rule->normal;
-     bool read_color = composite && !post && sf.read_color;
++    bool read_color = composite && !post && !air && sf.read_color;
      static const char version[] = "#version 450\n";
      static const char query[] =
-@@ -52,25 +102,35 @@ static VkPipeline scene_filter_pipeline(VkRenderPass rp, const char *src, bool c
+         "#extension GL_EXT_ray_query : require\n"
+@@ -52,25 +110,35 @@ static VkPipeline scene_filter_pipeline(VkRenderPass rp, const char *src, bool c
          "layout(location=0) out vec4 result;\n"
          "#line 1 1\n";
      static const char suffix[] = "\nvoid main() { result = relink_filter(ivec2(gl_FragCoord.xy)); }\n";
@@ -1394,7 +1452,7 @@ index bc6eac5..4649e41 100644
 +             "\n#line 1 2\n", src, suffix);
      size_t words;
 -    const char *name = post ? "scene.post" : composite ? "scene.mix" : src == rule->normal ? "scene.normal" : "scene.half";
-+    const char *name = probe ? "scene.probes" : post ? "scene.post" : composite ? "scene.mix" : src == rule->normal ? "scene.normal" : "scene.half";
++    const char *name = probe ? "scene.probes" : air ? "scene.air" : post ? "scene.post" : composite ? "scene.mix" : src == rule->normal ? "scene.normal" : "scene.half";
      uint32_t *spv = vk_glsl_to_spirv(glsl, STAGE_FRAGMENT, name, &words);
      free(glsl);
      if (!spv) return VK_NULL_HANDLE;
@@ -1417,7 +1475,7 @@ index bc6eac5..4649e41 100644
              (used & (1u << b[i].binding))) {
              free(spv);
              return VK_NULL_HANDLE;
-@@ -93,14 +153,19 @@ static bool scene_filter_init(const RmSceneFilter *rule) {
+@@ -93,14 +161,19 @@ static bool scene_filter_init(const RmSceneFilter *rule) {
      vkGetPhysicalDeviceFormatProperties(g_vk.phys, half_format, &props);
      VkFormatFeatureFlags features = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
      if ((props.optimalTilingFeatures & features) != features) return false;
@@ -1439,7 +1497,7 @@ index bc6eac5..4649e41 100644
      if (vkCreateDescriptorSetLayout(g_vk.dev, &di, NULL, &sf.ds) != VK_SUCCESS) return false;
      VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(SceneConstants)};
      VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
-@@ -111,6 +176,11 @@ static bool scene_filter_init(const RmSceneFilter *rule) {
+@@ -111,6 +184,11 @@ static bool scene_filter_init(const RmSceneFilter *rule) {
          sf.normal = scene_filter_pipeline(sf.half_rp, rule->normal, false, false);
          if (!sf.normal) return false;
      }
@@ -1451,7 +1509,7 @@ index bc6eac5..4649e41 100644
      sf.half = scene_filter_pipeline(sf.half_rp, rule->half, false, false);
      return sf.half != VK_NULL_HANDLE;
  }
-@@ -147,7 +217,7 @@ static void scene_filter_pass(VkRenderPass rp, VkPipeline pipe, VkImageView in,
+@@ -147,7 +225,7 @@ static void scene_filter_pass(VkRenderPass rp, VkPipeline pipe, VkImageView in,
      VkDescriptorSet set = vk_alloc_set(rt ? srq.ds : sf.ds);
      VkDescriptorImageInfo images[] = {{vk_default_sampler(in == sf.snapshot.view), in, VK_IMAGE_LAYOUT_GENERAL},
                                        {vk_default_sampler(false), depth, VK_IMAGE_LAYOUT_GENERAL}};
@@ -1460,7 +1518,7 @@ index bc6eac5..4649e41 100644
      unsigned count = 2;
      for (unsigned i = 0; i < 2; i++)
          wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = i,
-@@ -163,9 +233,28 @@ static void scene_filter_pass(VkRenderPass rp, VkPipeline pipe, VkImageView in,
+@@ -163,9 +241,28 @@ static void scene_filter_pass(VkRenderPass rp, VkPipeline pipe, VkImageView in,
          .dstSet = set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
          .pImageInfo = &snapshot};
      VkDescriptorImageInfo normal = {vk_default_sampler(false), sf.normals.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1490,10 +1548,11 @@ index bc6eac5..4649e41 100644
      vkUpdateDescriptorSets(g_vk.dev, count, wr, 0, NULL);
      VkRect2D scissor = {{0,0}, {w,h}};
      VkViewport vp = {0,0,(float)w,(float)h,0,1};
-@@ -191,6 +280,61 @@ static void scene_filter_copy(VkImage image, uint32_t w, uint32_t h) {
+@@ -191,7 +288,78 @@ static void scene_filter_copy(VkImage image, uint32_t w, uint32_t h) {
      vk_full_barrier(cb);
  }
  
+-static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, VkImageView depth, uint32_t w, uint32_t h) {
 +#ifdef MHGU_SCENE_NR_033
 +#include "scene_nr.h"
 +#endif
@@ -1549,10 +1608,27 @@ index bc6eac5..4649e41 100644
 +    last_stage = stage;
 +}
 +
- static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, VkImageView depth, uint32_t w, uint32_t h) {
++// Apply camera-dependent extinction after the game's final depth-tested
++// draws. The RGB blend preserves target alpha and never samples scene color.
++static bool scene_air_finish(VkFormat fmt, VkImage image, VkImageView color, VkImageView depth, uint32_t w, uint32_t h) {
++    if (!sf.final_air.pipe || sf.final_air.frame != g_present_count || sf.final_air.image != image ||
++        !color || !depth || vk_exiting()) return false;
++    VkPipeline pipe = sf.final_air.pipe;
++    sf.final_air.pipe = VK_NULL_HANDLE;
++    if (!rm_render_scene_enabled()) return false;
++    VkRenderPass rp = vk_render_pass(&fmt, 1, VK_FORMAT_UNDEFINED, 1);
++    gp_mark("  before Runtime Mod atmosphere");
++    scene_filter_pass(rp, pipe, sf.irradiance.view, depth, color, w, h, &sf.final_air.args);
++    gp_mark("  Runtime Mod atmosphere");
++    return true;
++}
++
++static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, VkImageView depth,
++                              uint32_t w, uint32_t h, bool early) {
      static uint64_t last = UINT64_MAX;
      const RmSceneFilter *rule = rm_scene_filter();
-@@ -221,6 +365,12 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
+     uint64_t frame = g_present_count;
+@@ -221,6 +389,12 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
      args.sun[3] = settings[25] > 0.5f ? 2.0f : settings[22];
      // Preflight all pipelines and targets before touching scene colour.
      if (!sf.half && !scene_filter_init(rule)) goto failed;
@@ -1565,7 +1641,7 @@ index bc6eac5..4649e41 100644
      VkRenderPass rp = vk_render_pass(&fmt, 1, VK_FORMAT_UNDEFINED, 1);
      unsigned i = 0;
      while (i < 4 && sf.mix_rp[i] && sf.mix_rp[i] != rp) i++;
-@@ -266,6 +416,7 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
+@@ -266,6 +440,7 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
          srq.active = rt;
          LOG("[shader-mod] scene ray query %s\n", rt ? "active (depth mesh BLAS + TLAS)" : "off");
      }
@@ -1573,9 +1649,26 @@ index bc6eac5..4649e41 100644
      // Keep the original texels for full-res material detail, including on the split comparison.
      SceneTarget *half = &sf.irradiance;
      // Reuse phase-local slots to stay within the portable 128-byte push limit.
-@@ -279,10 +430,20 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
+@@ -278,14 +453,41 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
+     scene_filter_pass(sf.half_rp, rt ? srq.half : sf.half, color, depth, half->view, half->w, half->h, &args);
      if (sf.read_color) scene_filter_copy(image, w, h);
      if (sf.normal) args.values[8] = settings[24];
++    bool late_air = rule->air && sf.read_color && settings[12] > 0 &&
++                    (settings[4] == 0 || settings[4] == 3);
++    if (late_air && !sf.air[i] && !sf.air_failed[i]) {
++        sf.air[i] = scene_filter_pipeline(rp, rule->air, true, false);
++        if (!sf.air[i]) {
++            sf.air_failed[i] = true;
++            LOG("[shader-mod] late atmosphere unavailable, using the scene composite\n");
++        }
++    }
++    if (late_air && sf.air[i]) {
++        sf.final_air.image = image;
++        sf.final_air.frame = frame;
++        sf.final_air.pipe = sf.air[i];
++        sf.final_air.args = args;
++        args.values[12] = 0.f;
++    }
      scene_filter_pass(rp, sf.mix[i], half->view, depth, color, w, h, &args);
 +    bool nr_split = false;
 +#ifdef MHGU_SCENE_NR_033
@@ -1594,9 +1687,13 @@ index bc6eac5..4649e41 100644
          scene_filter_copy(image, w, h);
          scene_filter_pass(rp, sf.post[i], sf.snapshot.view, depth, color, w, h, &final);
      }
++    if (!early) scene_air_finish(fmt, image, color, depth, w, h);
+     if (sf.post_active != post) {
+         sf.post_active = post;
+         LOG("[shader-mod] scene post %s mode %g distance %g strength %g range %g target %g\n",
 diff --git a/runtime/nvn/vulkan/scene_nr.h b/runtime/nvn/vulkan/scene_nr.h
 new file mode 100644
-index 0000000..dcb4778
+index 00000000..dcb47781
 --- /dev/null
 +++ b/runtime/nvn/vulkan/scene_nr.h
 @@ -0,0 +1,312 @@
@@ -1913,7 +2010,7 @@ index 0000000..dcb4778
 +    return false;
 +}
 diff --git a/runtime/nvn/vulkan/scene_ray_query.h b/runtime/nvn/vulkan/scene_ray_query.h
-index 6082bd3..2632660 100644
+index 6082bd32..26326602 100644
 --- a/runtime/nvn/vulkan/scene_ray_query.h
 +++ b/runtime/nvn/vulkan/scene_ray_query.h
 @@ -104,9 +104,12 @@ static bool scene_query_layout(bool mesh) {
@@ -1932,7 +2029,7 @@ index 6082bd3..2632660 100644
      if (vkCreateDescriptorSetLayout(g_vk.dev, &di, NULL, ds) != VK_SUCCESS) return false;
      VkPushConstantRange pc = {stage, 0, mesh ? 4 * sizeof(float) : sizeof(SceneConstants)};
 diff --git a/runtime/nvn/vulkan/vk.h b/runtime/nvn/vulkan/vk.h
-index af80a0f..194c9ff 100644
+index af80a0f3..194c9ff2 100644
 --- a/runtime/nvn/vulkan/vk.h
 +++ b/runtime/nvn/vulkan/vk.h
 @@ -49,6 +49,7 @@ typedef struct {
@@ -1952,7 +2049,7 @@ index af80a0f..194c9ff 100644
  
  // ---- step markers: which step the GPU was in when the device was lost (gpusteps.c; on in compatibility mode)
 diff --git a/runtime/runtime_mod.c b/runtime/runtime_mod.c
-index 563a2e5..b11164b 100644
+index 563a2e54..b11164b6 100644
 --- a/runtime/runtime_mod.c
 +++ b/runtime/runtime_mod.c
 @@ -9489,7 +9489,16 @@ static RmMod *filter_owner;
@@ -1999,7 +2096,7 @@ index 563a2e5..b11164b 100644
      pthread_mutex_unlock(&scene_config_lock);
      return on;
 diff --git a/runtime/runtime_mod_lua.c b/runtime/runtime_mod_lua.c
-index 6be0b0d..440ad1c 100644
+index 6be0b0da..440ad1c4 100644
 --- a/runtime/runtime_mod_lua.c
 +++ b/runtime/runtime_mod_lua.c
 @@ -16,6 +16,7 @@
@@ -2035,7 +2132,7 @@ index 6be0b0d..440ad1c 100644
          {"setting_int", l_setting_int},
          {"setting_choice", l_setting_choice},
 diff --git a/runtime/runtime_render_hooks.h b/runtime/runtime_render_hooks.h
-index afb6be1..c7cc407 100644
+index afb6be16..c7cc407a 100644
 --- a/runtime/runtime_render_hooks.h
 +++ b/runtime/runtime_render_hooks.h
 @@ -1,6 +1,7 @@
@@ -2065,20 +2162,27 @@ index afb6be1..c7cc407 100644
  // references to hle_* live in runtime_mod.c). Wrappers use an opaque CPU pointer; HostFn's Cpu* ABI is identical.
 diff --git a/tests/mod-shaders/first/shaders/0011223344556679.frag.env.glsl b/tests/mod-shaders/first/shaders/0011223344556679.frag.env.glsl
 new file mode 100644
-index 0000000..2b5ba4c
+index 00000000..2b5ba4cb
 --- /dev/null
 +++ b/tests/mod-shaders/first/shaders/0011223344556679.frag.env.glsl
 @@ -0,0 +1 @@
 +void relink_shader() { c0.rgb *= 0.9; }
+diff --git a/tests/mod-shaders/first/shaders/scene.air.glsl b/tests/mod-shaders/first/shaders/scene.air.glsl
+new file mode 100644
+index 00000000..2da16ac3
+--- /dev/null
++++ b/tests/mod-shaders/first/shaders/scene.air.glsl
+@@ -0,0 +1 @@
++vec4 relink_filter(ivec2 p) { return texelFetch(sceneDepth, p, 0).rrrr; }
 diff --git a/tests/mod-shaders/first/shaders/scene.environment.glsl b/tests/mod-shaders/first/shaders/scene.environment.glsl
 new file mode 100644
-index 0000000..c0bfc2b
+index 00000000..c0bfc2b4
 --- /dev/null
 +++ b/tests/mod-shaders/first/shaders/scene.environment.glsl
 @@ -0,0 +1 @@
 +float envTest() { return env.light.x; }
 diff --git a/tests/mod-shaders/first/shaders/scene.half.glsl b/tests/mod-shaders/first/shaders/scene.half.glsl
-index 68d0e27..cca6c2d 100644
+index 68d0e27b..cca6c2d5 100644
 --- a/tests/mod-shaders/first/shaders/scene.half.glsl
 +++ b/tests/mod-shaders/first/shaders/scene.half.glsl
 @@ -1 +1,2 @@
@@ -2086,22 +2190,23 @@ index 68d0e27..cca6c2d 100644
  vec4 relink_filter(ivec2 p) { return texelFetch(inputImage, p*2, 0); }
 diff --git a/tests/mod-shaders/first/shaders/scene.probes.glsl b/tests/mod-shaders/first/shaders/scene.probes.glsl
 new file mode 100644
-index 0000000..af2b5e2
+index 00000000..af2b5e21
 --- /dev/null
 +++ b/tests/mod-shaders/first/shaders/scene.probes.glsl
 @@ -0,0 +1 @@
 +vec4 relink_filter(ivec2 p) { return vec4(envTest()); }
 diff --git a/tests/test_mod_shaders.c b/tests/test_mod_shaders.c
-index d7b91d6..cb4e0f8 100644
+index d7b91d6e..df44f86b 100644
 --- a/tests/test_mod_shaders.c
 +++ b/tests/test_mod_shaders.c
-@@ -19,6 +19,12 @@ int main(int argc, char **argv) {
+@@ -19,6 +19,13 @@ int main(int argc, char **argv) {
      assert(rm_scene_filter() && !strcmp(rm_scene_filter()->owner, "first"));
      assert(strstr(rm_scene_filter()->half, "inputImage"));
      assert(rm_scene_filter()->normal && strstr(rm_scene_filter()->normal, "sceneDepth"));
 +    assert(rm_scene_filter()->opaque);
 +    assert(rm_scene_filter()->environment && strstr(rm_scene_filter()->environment,"env.light"));
 +    assert(rm_scene_filter()->probes && strstr(rm_scene_filter()->probes,"envTest"));
++    assert(rm_scene_filter()->air && strstr(rm_scene_filter()->air,"sceneDepth"));
 +    const RmShader *material = rm_shader_find(STAGE_FRAGMENT, id + 2);
 +    assert(material && material->environment && material->after);
 +    assert(!rm_shader_find(STAGE_VERTEX, id + 2));
@@ -2110,7 +2215,7 @@ index d7b91d6..cb4e0f8 100644
      const RmShader *edit = rm_shader_find(STAGE_FRAGMENT, id);
 diff --git a/tests/test_probe_bake.c b/tests/test_probe_bake.c
 new file mode 100644
-index 0000000..a351d5d
+index 00000000..a351d5de
 --- /dev/null
 +++ b/tests/test_probe_bake.c
 @@ -0,0 +1,34 @@
@@ -2150,7 +2255,7 @@ index 0000000..a351d5d
 +}
 diff --git a/tests/test_probe_worker.c b/tests/test_probe_worker.c
 new file mode 100644
-index 0000000..953f751
+index 00000000..953f751e
 --- /dev/null
 +++ b/tests/test_probe_worker.c
 @@ -0,0 +1,68 @@
@@ -2223,7 +2328,7 @@ index 0000000..953f751
 +    return 0;
 +}
 diff --git a/tests/test_runtime_mod.c b/tests/test_runtime_mod.c
-index ea78af5..2146be9 100644
+index ea78af53..2146be99 100644
 --- a/tests/test_runtime_mod.c
 +++ b/tests/test_runtime_mod.c
 @@ -1849,15 +1849,36 @@ static void test_scene_filter_settings(void) {
