@@ -42,7 +42,11 @@ float edgeWeight(vec2 uv) {
     return smoothstep(0.0,0.065,min(d.x,d.y));
 }
 vec3 keyLight() {
-    return normalize(scene.sun.xyz + scene.up.xyz * (scene.t.x<0.5 || scene.t.x>2.5 ? 0.0 : (scene.t.x<1.5 ? 0.31 : -0.36)));
+    vec3 k = scene.sun.xyz + scene.up.xyz * (scene.t.x<0.5 || scene.t.x>2.5 ? 0.0 : (scene.t.x<1.5 ? 0.31 : -0.36));
+#ifdef RELINK_ENVIRONMENT
+    if (localLight()) return zoneSun(k);
+#endif
+    return normalize(k);
 }
 vec3 colorAt(ivec2 at) { return clamp(texelFetch(inputImage,at,0).rgb*2.1,0.0,1.55); }
 
@@ -55,6 +59,16 @@ vec4 reflection(vec3 P, vec3 N, vec3 base, ivec2 size, float phase) {
     float rough = clamp(scene.r.y,0.0,1.0);
     float saturation = max(base.r,max(base.g,base.b)) - min(base.r,min(base.g,base.b));
     float gloss = 1.0 - 0.79*smoothstep(0.08,0.44,saturation);
+#ifdef RELINK_ENVIRONMENT
+    if (localLight() && env.material.x > 0.0) {
+        // Matte ground, foliage and damp dim rock. These broad priors never
+        // grant a pixel a water or leaf shader, only modify specular width.
+        float levelGround = smoothstep(0.65,0.96,dot(N,scene.up.xyz));
+        float damp = canopy()*(1.0-levelGround)*(1.0-smoothstep(0.11,0.41,dot(base,Y)))*gloss;
+        float dry = (0.26*levelGround+0.12*(1.0-gloss))*(1.0-damp);
+        rough = clamp(rough+env.material.x*(dry-0.13*damp),0.01,1.0);
+    }
+#endif
     float fresnel = 0.095 + 0.72*pow(grazing,3.5);
     float gain = scene.q.z * fresnel * gloss * (1.0-0.84*rough) * smoothstep(-0.2,0.26,R.z);
     if (gain < 0.007) return vec4(0.0);
@@ -186,6 +200,9 @@ vec3 volumeLight(vec3 P, vec3 base, float phase) {
     float extinction = strength*(1.0-exp2(-0.00019*(end-160.0)));
     vec3 color = scene.t.x>2.5 ? vec3(1.02,1.0,0.96) : scene.t.x>1.5 ? vec3(1.20,0.56,0.26) :
                  scene.t.x>0.5 ? vec3(0.98,1.00,1.04) : vec3(1.06,0.88,0.62);
+#ifdef RELINK_ENVIRONMENT
+    if (localLight()) color *= keyTint()*mix(0.65,1.05,outdoors())*(atNight() ? 0.45 : 1.0);
+#endif
     float scatter = 0.12+0.88*smoothstep(0.04,0.45,dot(base,Y));
     return extinction*(color*phaseFn*visibility*scatter-0.36*base);
 }
@@ -232,6 +249,74 @@ void traceDiffuse(vec3 P, vec3 N, ivec2 size, float radius, float aoRadius,
 }
 #endif
 
+#ifdef RELINK_ENVIRONMENT
+// Use recorded light up to a few metres outside the visible receiver.
+// Separate sky occlusion from contact AO and from directional shadow.
+vec3 localTransport(vec3 P, vec3 N, vec3 base, vec3 L, float fade, bool bounce,
+                    inout float shadow, out float cover) {
+    cover = 0.0;
+    if (env.light.w <= 0.0 || fade <= 0.0 || P.z >= 5200.0) return vec3(0);
+    vec3 n = viewToWorld(N);
+    vec3 g = gridAtEye()+viewToWorld(P)/128.0 + n*0.88;
+    vec3 sun = viewToWorld(L);
+
+    vec4 upper = probeAt(g + vec3(0,2.15,0));
+    vec4 high = probeAt(g + vec3(0,5.5,0));
+    vec4 direct = probeAt(g + sun*2.45);
+    vec4 farLight = probeAt(g + sun*5.35);
+    float weight = fade*env.light.w*(1.0-smoothstep(2550.0,5200.0,P.z));
+    float occ = clamp(0.70*upper.a+0.55*high.a,0.0,1.0);
+    cover = weight*occ*env.key.w;
+    float blockage = clamp(0.75*direct.a+0.52*farLight.a,0.0,1.0);
+    shadow = max(shadow,blockage*weight*env.key.w*0.52*smoothstep(-0.08,0.56,dot(N,L)));
+    if (!bounce) return vec3(0);
+    vec4 nearLight = probeAt(g + n*0.75);
+    vec3 energy = nearLight.rgb*0.52 + upper.rgb*0.27 + direct.rgb*0.21;
+    energy = max(vec3(0),mix(vec3(dot(energy,Y)),energy,scene.p.z));
+    return min(vec3(0.08),sqrt(energy*base)*weight*(0.078*scene.p.x));
+}
+
+// Sample projected daylight along a finite view segment. Only visible, bright
+// openings are emitters. The surface depth limits the path, including at banks.
+vec3 shafts(vec3 P, vec3 L, float phase, ivec2 size, float cover) {
+    float strength = env.light.z*outdoors()*min(1.0,scene.t.y);
+    if (strength <= 0.0 || P.z <= 320.0) return vec3(0);
+    vec3 ray = normalize(P);
+    float mu = dot(ray,L);
+    float angular = smoothstep(-0.55,0.95,mu);
+    if (angular <= 0.0) return vec3(0);
+    float reach = min(length(P),4700.0);
+    int count = scene.q.y < 0.5 ? 4 : (scene.q.y < 1.5 ? 7 : 10);
+    // Q(t) = t*ray + offset. Solve the four frustum inequalities once.
+    // The receiver ray is inside the frustum, so all valid t form a suffix.
+    vec3 offset = L*min(1450.0,0.33*reach);
+    vec2 lens = scene.projection.xy;
+    vec2 a = (-offset.xy-offset.z*lens)/max(ray.z*lens+ray.xy,vec2(1e-6));
+    vec2 b = ( offset.xy-offset.z*lens)/max(ray.z*lens-ray.xy,vec2(1e-6));
+    vec2 enter = max(a,b);
+    float start = max(240.0,max((scene.projection.z-offset.z)/ray.z,max(enter.x,enter.y)));
+    if (start >= reach) return vec3(0);
+    float sum = 0.0;
+    for (int j=0;j<count;++j) {
+        float u = (float(j)+phase)/float(count);
+        vec3 Q = ray*mix(start,reach,u)+offset;
+        vec2 uv = clamp(projectUV(Q),0.0,1.0);
+        ivec2 q = min(ivec2(uv*vec2(size)),size-1);
+        float d = texelFetch(sceneDepth,q,0).r;
+        float gap = viewZ(d)-Q.z;
+        float visible = smoothstep(0.0,590.0,gap)*edgeWeight(uv);
+        if (visible > 0.0) {
+            float lum = dot(colorAt(q),Y);
+            sum += visible*smoothstep(0.27,0.87,lum);
+        }
+    }
+    float optical = 1.0-exp2(-0.00042*(reach-start));
+    float amount = strength*angular*optical*sum/float(count);
+    amount *= (0.26+0.74*canopy())*(atNight() ? 0.20 : 1.0);
+    return keyTint()*amount*(1.0-0.58*clamp(cover,0.0,1.0));
+}
+#endif
+
 vec4 relink_filter(ivec2 pixel) {
     ivec2 size = textureSize(sceneDepth,0), limit = size-1;
     ivec2 at = min(2*pixel+1,limit);
@@ -244,9 +329,20 @@ vec4 relink_filter(ivec2 pixel) {
     vec3 P = unproject(at,scale,viewZ(depth));
     vec4 fitted = texelFetch(sceneNormals,pixel,0);
     vec3 N = fitted.xyz;
-    int mode = scene.q.x==0.0 && scene.sun.w>1.5 ? 8 : int(scene.q.x);
+    int mode = scene.q.x==0.0 && scene.sun.w>1.5 ? 10 : int(scene.q.x);
     if (mode == 4) return vec4(N*0.5+0.5,0.0);
     if (fitted.w<0.01) return vec4(0.0);
+#ifdef RELINK_BAKED_PROBES
+    if (mode == 8 || mode == 9) {
+        vec4 light;
+        vec3 moment;
+        float valid = terrainLight(P,N,light,moment);
+        // GU applies exposure and bloom after this pass. Keep the
+        // diagnostic midtones below its highlight shoulder.
+        vec3 view = mode == 8 ? vec3(light.a*light.a*0.24) : light.rgb*0.72;
+        return vec4(valid > 0.0 ? view : vec3(0),0.0);
+    }
+#endif
     float radius = clamp(scene.p.y,30.0,800.0);
     float aoRadius = clamp(scene.r.x,20.0,360.0);
     bool useAO = scene.s.z > 0.5 && scene.p.w > 0.0;
@@ -261,7 +357,7 @@ vec4 relink_filter(ivec2 pixel) {
     vec3 base = colorAt(at);
     vec4 reflected = vec4(0.0);
     float shadow = 0.0;
-    bool composite = mode == 0 || mode == 3 || mode == 8;
+    bool composite = mode == 0 || mode == 3 || mode == 10;
     bool wantShadow = composite || mode == 7;
     // Keep diagnostic views from paying for effects they never display.
     if (fade > 0.0) {
@@ -282,10 +378,39 @@ vec4 relink_filter(ivec2 pixel) {
     float pale = (1.0-smoothstep(0.045,0.20,spread))*smoothstep(0.26,0.54,dot(base,Y));
     float ground = smoothstep(0.82,0.985,dot(N,scene.up.xyz))*(1.0-smoothstep(820.0,1250.0,P.z));
     shadow *= 1.0-ground*mix(0.24,0.975,pale);
+#ifdef RELINK_ENVIRONMENT
+    float cover = 0.0;
+    vec3 cached = vec3(0);
+    bool envOn = localLight() && (wantShadow || mode == 1);
+    if (envOn) {
+        vec3 L = keyLight();
+        cached = localTransport(P,N,base,L,fade,scene.p.x>0.0 && mode!=7,shadow,cover);
+#ifdef RELINK_BAKED_PROBES
+        vec4 terrain;
+        vec3 moment;
+        float w = terrainLight(P,N,terrain,moment)*fade;
+        if (w > 0.0) {
+            // The first moment encodes blocked directions. Keep local contact
+            // shadows and AO distinct, and never count the same occluder twice.
+            float blocked = clamp(1.0-terrain.a,0.0,1.0);
+            float key = clamp(0.32*blocked+1.55*dot(moment,viewToWorld(L)),0.0,1.0);
+            float occlusion = w*env.key.w;
+            cover = max(cover,blocked*occlusion);
+            shadow = max(shadow,key*occlusion*0.72*smoothstep(-0.1,0.60,dot(N,L)));
+            if (mode != 7 && scene.p.x > 0.0) {
+                vec3 radiance = max(vec3(0),mix(vec3(dot(terrain.rgb,Y)),terrain.rgb,scene.p.z));
+                float gain = w*scene.p.x*(atNight() ? 0.080 : 0.126);
+                vec3 diffuse = radiance*sqrt(base)*mix(skyTint(),keyTint(),0.42);
+                cached += min(vec3(0.065),diffuse*gain*(0.60+0.40*terrain.a));
+            }
+        }
+#endif
+    }
+#endif
     if (mode == 7) return vec4(0.0,0.0,0.0,shadow);
     int dirs = scene.q.y < 0.5 ? 5 : (scene.q.y < 1.5 ? 8 : 12);
     int steps = scene.q.y < 0.5 ? 4 : (scene.q.y < 1.5 ? 6 : 8);
-    bool needBounce = scene.p.x>0.0 && mode!=2 && mode!=6 && (mode!=8 || at.x>=size.x/2);
+    bool needBounce = scene.p.x>0.0 && mode!=2 && mode!=6 && (mode!=10 || at.x>=size.x/2);
     // Preserve the same angular phases and contact spacing in AO-only pixels.
     int wideSteps = needBounce && outer>rPixels ? int(scene.q.y)+2 : 0;
     float angle = 6.2831853/float(dirs);
@@ -382,12 +507,31 @@ vec4 relink_filter(ivec2 pixel) {
     // bright neighbour contributes to a bilateral tap at full resolution.
     bounce *= (1.0-0.75*smoothstep(0.34,0.86,lum))*(1.0-0.88*ao);
     bounce *= 1.0-0.38*smoothstep(0.80,0.99,dot(N,scene.up.xyz));
-    if (mode == 8 && at.x<size.x/2) bounce = vec3(0.0);
+#ifdef RELINK_ENVIRONMENT
+    if (envOn) bounce += cached*(1.0-ao)*(1.0-smoothstep(0.28,0.82,lum));
+#endif
+    if (mode == 10 && at.x<size.x/2) bounce = vec3(0.0);
     if (mode == 1) return vec4(bounce*0.5,0.0);
     vec3 bloom = scene.r.z > 0.0 ? glow(at,size,seed)*max(vec3(0.0),1.0-base) : vec3(0.0);
     vec3 incident = bounce+(reflected.rgb-base*reflected.a)*(1.0-ao)+bloom;
 #ifdef RELINK_RAY_QUERY
     if (rtPixel) incident += volumeLight(P,base,seed);
+#endif
+#ifdef RELINK_ENVIRONMENT
+    if (envOn) {
+        vec3 L = keyLight();
+        float upness = clamp(dot(N,scene.up.xyz),0.0,1.0);
+        float openness = clamp(1.0-cover,0.0,1.0);
+        float shade = 1.0-smoothstep(0.065,0.44,lum);
+        float sky = env.light.y*fade*openness*shade*(0.32+0.68*upness)*(1.0-ao);
+        incident += skyTint()*sqrt(base)*(sky*0.117)*(atNight() ? 0.57 : 1.0);
+        incident -= base*(0.115*cover);
+        float scale = 1.0;
+#ifdef RELINK_RAY_QUERY
+        if (rtPixel) scale = 1.0-smoothstep(0.0,0.30,scene.up.w)*0.72;
+#endif
+        incident += scale*shafts(P,L,seed,size,cover)*fade;
+    }
 #endif
     // Every integer through 2047 is exact in FP16. Keep sky and key
     // visibility separate until after decoding each nearest-filtered tap.

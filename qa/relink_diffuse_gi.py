@@ -28,6 +28,11 @@ def run(a):
         shutil.copytree(a.fixture / "save/save_0", out / "save/save_0", dirs_exist_ok=True)
     else:
         shutil.copy2(a.fixture / "save/save_0/system", out / "save/save_0/system")
+    if a.bake_cache:
+        dest = out / "cache/light-reconstruction"
+        dest.mkdir(parents=True)
+        for entry in a.bake_cache.glob("*.lrp"):
+            shutil.copy2(entry, dest / entry.name)
     if a.cache:
         shutil.copytree(a.cache / "spirv", out / "cache/spirv")
     ini = (a.fixture / "mhguxx-relink.ini").read_bytes().replace(b"BackgroundInput = On", b"BackgroundInput = Off")
@@ -80,6 +85,15 @@ rm.event('host.frame',function()
         assert(rm.config_get_choice('scene_16') == '自然')
         assert(rm.config_get_choice('scene_26') == '关闭')
         assert(rm.config_get_choice('scene_30') == '关闭')
+        if type(rm.scene_environment_version) == 'function' then
+            assert(rm.config_get_choice('scene_35') == '跟随地图')
+            assert(math.abs(rm.config_get_float('scene_38') - 0.85) < 0.001)
+        end
+        if type(rm.scene_bake_status) == 'function' then
+            assert(rm.config_get_bool('scene_43'))
+            assert(rm.config_get_choice('scene_45') == '正常')
+            assert(math.abs(rm.config_get_float('scene_44') - 0.85) < 0.001)
+        end
         assert(math.abs(rm.config_get_float('scene_31') - 0.75) < 0.001)
         assert(math.abs(rm.config_get_float('scene_27') - 600) < 0.001)
         assert(math.abs(rm.config_get_float('scene_28') - 0.90) < 0.001)
@@ -92,6 +106,8 @@ rm.event('host.frame',function()
 end)
 """
             lua.write_text(source, encoding="utf-8")
+        if a.invalid_probes:
+            (target / "shaders" / "scene.probes.glsl").write_text("invalid;\n")
         if a.invalid or a.invalid_normal or a.invalid_post:
             bad = "scene.post.glsl" if a.invalid_post else ("scene.normal.glsl" if a.invalid_normal else "scene.mix.glsl")
             (target / "shaders" / bad).write_text("vec4 relink_filter(ivec2 p){return bad_code;}\n")
@@ -166,7 +182,7 @@ end)
                     time.sleep(3.1)
                     shot("arrival")
                     wait("[discord] town " + str(a.visit_id), 6)
-            if a.profile:
+            def profile():
                 profile_start = len(read())
                 for _ in range(a.profile_pairs):
                     send("gpuprof")
@@ -178,7 +194,29 @@ end)
                     print(f"Scene filter GPU time over {len(samples)} frames "
                           f"(median {statistics.median(samples):.4f} ms, "
                           f"range {min(samples):.3f} to {max(samples):.3f} ms)")
+                return samples
+            if a.profile:
+                samples = profile()
             shot("scene")
+            if a.expect_bake:
+                states = re.findall(r"\[scene-bake\] (\w+) ", read())
+                print("Bake states", states)
+                if opts.get("scene_45") in ("烘焙天光", "烘焙反弹光"):
+                    view = 8 if opts["scene_45"] == "烘焙天光" else 9
+                    assert f" view={view} " in read()
+                assert "scene filter applied" in read() and "scene filter unavailable" not in read()
+                if a.expect_bake == "off":
+                    assert not states or states[-1] == "off", states
+                else:
+                    assert states and states[-1] == a.expect_bake, states
+            if a.expect_zone:
+                zone = "environment " + a.expect_zone.replace(",", " ")
+                assert zone in read(), zone
+                assert "rejected, using stock stage" not in read()
+                assert "scene filter unavailable" not in read()
+            if a.invalid_probes:
+                assert "scene probes unavailable" in read()
+                assert "scene filter applied" in read()
             if a.neural:
                 log_text = read()
                 if a.neural == "on":
@@ -195,7 +233,7 @@ end)
                 send("A 6")
                 time.sleep(2.0)
                 shot("talk")
-            if a.f1 or a.opaque_toggle:
+            if a.f1 or a.opaque_toggle or a.environment_menu or a.bake_menu or a.bake_toggle:
                 def key(name):
                     send(f"keyev {name} 1")
                     time.sleep(.08)
@@ -248,7 +286,38 @@ end)
                     pad("RIGHT")
                     restored = scan("lighting-restored", True)
                     print(f"F1 off/on: {initial} initial and {restored} restored early split/draws, 0 splits while off")
-                if a.f1:
+                if a.bake_toggle:
+                    pad("DOWN", 11)
+                    key("Return")
+                    pad("DOWN")
+                    for label, key_name, marker in (("enabled", None, None), ("disabled", "LEFT", "off"),
+                                                     ("restored", "RIGHT", "hit")):
+                        if key_name:
+                            begin = len(read())
+                            pad(key_name)
+                            time.sleep(0.85)
+                            assert f"[scene-bake] {marker} " in read()[begin:]
+                        shot("bake-" + label)
+                        print("Baking " + label, flush=True)
+                        assert profile()
+                elif a.bake_menu:
+                    pad("DOWN", 11)
+                    key("Return")
+                    shot("baking")
+                    pad("DOWN", 3)
+                    key("Return")
+                    shot("bake-status")
+                    start = len(read())
+                    pad("DOWN")
+                    key("Return")
+                    time.sleep(2.0)
+                    shot("refreshed")
+                    assert "[scene-bake] baked " in read()[start:], read()[start:][-900:]
+                elif a.environment_menu:
+                    pad("DOWN", 10)
+                    key("Return")
+                    shot("environment")
+                elif a.f1:
                     pad("DOWN", 9)
                     key("Return")
                     shot("neural")
@@ -285,7 +354,7 @@ end)
                 shot("menu")
             s = read()
             print("\n".join(x for x in s.splitlines() if any(k in x for k in
-                  ("[shader-mod]", "[rm:diffuse-gi]", "Runtime Mods summary", "[crash]", "shader error", "failed to load"))))
+                  ("[shader-mod]", "[scene-bake]", "[rm:diffuse-gi]", "Runtime Mods summary", "[crash]", "shader error", "failed to load"))))
             if not a.stock:
                 assert "registered scene filter" in s
                 expect = not (a.invalid or a.invalid_normal or a.msaa > 1 or opts.get("scene_enabled") == "false")
@@ -298,10 +367,13 @@ end)
                     assert "normals 1" in s
                 if expect and a.legacy:
                     assert "normals 0" in s
-                wants_rt = opts.get("scene_7") == "true" and expect
+                debug = (opts.get("scene_45", "正常") != "正常" and opts.get("scene_43") != "false"
+                         and float(opts.get("scene_44", "0.85")) > 0 and opts.get("scene_35") != "关闭"
+                         and "[scene-bake]" in s)
+                wants_rt = opts.get("scene_7") == "true" and expect and not debug
                 if expect and (target / "shaders/scene.post.glsl").exists():
                     mode = {"关闭": 0, "自动": 1, "手动": 2}[opts.get("scene_26", "关闭")]
-                    enabled = bool(mode) and float(opts.get("scene_28", "0.90")) > 0
+                    enabled = not debug and bool(mode) and float(opts.get("scene_28", "0.90")) > 0
                     before = s.split("Scene defaults restored")[0]
                     assert ("scene post unavailable" in before) == (a.invalid_post and enabled)
                     assert ("scene post active" in before) == (enabled and not a.invalid_post)
@@ -346,6 +418,13 @@ if __name__ == "__main__":
     p.add_argument("--visit", choices=("hub","bherna"))
     p.add_argument("--walk-hub", action="store_true")
     p.add_argument("--talk", action="store_true", help="Capture village dialogue from the Bherna reference position")
+    p.add_argument("--bake-cache", type=Path, help="Seed the test directory with baked .lrp files")
+    p.add_argument("--expect-bake", choices=("baked", "hit", "off", "failed", "absent", "volatile"))
+    p.add_argument("--bake-toggle", action="store_true", help="Profile the same scene with F1 baking on/off/on")
+    p.add_argument("--bake-menu", action="store_true", help="Test F1 bake status and manual refresh")
+    p.add_argument("--expect-zone", help="Check location, e.g. kind=1,map=1,area=6,night=1,probes=1")
+    p.add_argument("--environment-menu", action="store_true", help="Open the environment section (Scene FX 9 with NR)")
+    p.add_argument("--invalid-probes", action="store_true", help="Check optional cache failure on Scene FX 9")
     p.add_argument("--f1", action="store_true", help="Capture F1 groups, DLSSNR controls and renderer status")
     p.add_argument("--opaque-toggle", action="store_true",
                    help="Verify the actual opaque split, snapshot invalidation and early draw across F1 off/on")

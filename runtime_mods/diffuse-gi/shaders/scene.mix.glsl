@@ -39,7 +39,24 @@ float detailAt(ivec2 p, ivec2 limit, float depth, float nz, float lum) {
 // Use the same optical depth for the scene and its distant background.
 // Beyond the local lighting range the transmittance converges monotonically,
 // including sky geometry drawn at the far plane.
-vec3 atmosphere(vec3 color, float z) {
+vec3 atmosphere(vec3 color, float z, vec3 dir) {
+#ifdef RELINK_ENVIRONMENT
+    if (localLight()) {
+        float height = dot(dir,scene.up.xyz);
+        float horizon = 1.0-smoothstep(0.03,0.52,abs(height));
+        float mist = canopy();
+        float density = (1.0+1.18*mist)*mix(0.70,1.22,horizon);
+        float range = max(z-475.0,0.0)*density/3650.0;
+        float fog = scene.s.x*(1.0-exp2(-range))*(1.17+0.65*mist);
+        // Distant sky receives less extinction than terrain. No discontinuity
+        // at the far-lighting cut, where we stop evaluating material detail.
+        fog *= 1.0-0.65*smoothstep(10500.0,30000.0,z);
+        float sun = pow(max(0.0,dot(dir,zoneSun(worldToView(env.key.xyz)))),6.0);
+        vec3 tint = mix(hazeTint(),keyTint()*0.86,0.34*sun);
+        if (scene.t.x>=1.5 && scene.t.x<2.5) tint *= vec3(1.22,0.79,0.66);
+        return mix(color,tint/2.1,clamp(fog,0.0,0.55));
+    }
+#endif
     float opticalDepth = max(0.0,z-820.0)/4350.0;
     float air = clamp(scene.s.x,0.0,0.35)*(1.0-exp2(-opticalDepth));
     bool dusk = scene.t.x>=1.5 && scene.t.x<2.5;
@@ -61,14 +78,18 @@ vec3 relight(ivec2 p, ivec2 limit, float depth, float nz, vec4 fit, vec3 indirec
     float excess = max(0.0,cloudLum-knee);
     float cloud = (knee+excess/(1.0+6.5*excess))/max(knee,cloudLum);
     original *= mix(1.0,cloud,distant*min(1.0,scene.r.x));
-    if (depth>=0.999999 || z>18000.0) return atmosphere(original,z);
     vec2 xy = ((vec2(p)+0.5)*2.0/vec2(limit+1)-1.0)*scene.projection.xy;
     vec3 V = normalize(vec3(-xy,-1.0));
+    if (depth>=0.999999 || z>18000.0) return atmosphere(original,z,-V);
     vec3 N = fit.xyz*inversesqrt(max(dot(fit.xyz,fit.xyz),1e-7));
     vec3 up = scene.up.xyz;
     bool warm = scene.t.x<0.5, clear = scene.t.x>=0.5 && scene.t.x<1.5;
     bool dusk = scene.t.x>=1.5 && scene.t.x<2.5;
-    vec3 L = normalize(scene.sun.xyz + up*(clear ? 0.31 : (dusk ? -0.36 : 0.0)));
+    vec3 k = scene.sun.xyz + up*(clear ? 0.31 : (dusk ? -0.36 : 0.0));
+    vec3 L = normalize(k);
+#ifdef RELINK_ENVIRONMENT
+    if (localLight()) L = zoneSun(k);
+#endif
     vec3 base = original*2.1;
     float lum = dot(base,luma);
     float peak = max(base.r,max(base.g,base.b));
@@ -85,6 +106,14 @@ vec3 relight(ivec2 p, ivec2 limit, float depth, float nz, vec4 fit, vec3 indirec
     vec3 sunColor = warm ? vec3(1.08,1.0,0.89) : (dusk ? vec3(1.26,0.79,0.52) : vec3(1.0));
     vec3 skyColor = warm ? vec3(0.94,0.98,1.06) : (dusk ? vec3(0.79,0.76,1.02) :
                     (clear ? vec3(0.93,0.98,1.06) : vec3(1.0)));
+#ifdef RELINK_ENVIRONMENT
+    if (localLight()) {
+        float factor = outdoors()*min(env.light.y,1.45);
+        float cool = (1.0-smoothstep(0.07,0.47,lum))*0.50 + (1.0-vis*key)*0.50;
+        skyColor *= mix(vec3(1),skyTint(),factor*(0.23+0.77*cool));
+        sunColor *= mix(vec3(1),keyTint(),factor*(dusk ? 0.52 : 1.0));
+    }
+#endif
     // Preserve the game's white point. Lit peaks have less room for added
     // light, and a bright painted material stays legible when facing away.
     float white = smoothstep(0.52,1.05,lum);
@@ -110,7 +139,17 @@ vec3 relight(ivec2 p, ivec2 limit, float depth, float nz, vec4 fit, vec3 indirec
     float rim = pow(1.0-ndv,3.5);
     float chroma = (peak-min(base.r,min(base.g,base.b)))/max(peak,0.05);
     float smoothMat = 1.0-smoothstep(0.12,0.55,chroma);
-    float spec = pow(clamp(dot(N,normalize(L+V)),0.0,1.0),20.0);
+    float exponent = 20.0;
+#ifdef RELINK_ENVIRONMENT
+    if (localLight() && env.material.x>0.0) {
+        float damp = canopy()*(1.0-floorMask)*smoothMat*(1.0-smoothstep(0.14,0.39,lum));
+        float textureContrast = min(1.0,abs(detail)*21.0);
+        float finish = clamp(0.32 + damp*0.58 - 0.23*textureContrast - 0.18*floorMask,0.0,1.0);
+        exponent *= mix(1.0,0.54+1.98*finish,env.material.x);
+        smoothMat = clamp(smoothMat + env.material.x*(0.36*damp-0.42*textureContrast),0.0,1.0);
+    }
+#endif
+    float spec = pow(clamp(dot(N,normalize(L+V)),0.0,1.0),exponent);
     vec3 shine = sunColor*(vis*max(ndl,0.0))*(spec*(0.045+0.17*smoothMat)+rim*0.045)
                + skyColor*(rim*max(sky,0.0)*(0.012+0.04*smoothMat));
     shine *= level*(1.0-0.90*floorMask)*(1.0-ao)*smoothstep(0.05,0.34,lum);
@@ -122,7 +161,7 @@ vec3 relight(ivec2 p, ivec2 limit, float depth, float nz, vec4 fit, vec3 indirec
     float headroom = 1.0-smoothstep(0.52,1.08,peak);
     c = base+min(delta,vec3(0.0))+max(delta,vec3(0.0))*headroom/(1.0+1.35*extra);
 
-    return atmosphere(c/2.1,z);
+    return atmosphere(c/2.1,z,-V);
 }
 
 void accumulateTap(ivec2 at, ivec2 tap, ivec2 p, float z, float nz, float sigma, vec2 slope,
@@ -144,12 +183,12 @@ void accumulateTap(ivec2 at, ivec2 tap, ivec2 p, float z, float nz, float sigma,
 
 vec4 relink_filter(ivec2 at) {
     ivec2 limit = textureSize(sceneDepth,0)-1;
-    int mode = scene.q.x==0.0 && scene.sun.w>1.5 ? 8 : int(scene.q.x);
+    int mode = scene.q.x==0.0 && scene.sun.w>1.5 ? 10 : int(scene.q.x);
     if (mode == 3 && at.x < (limit.x+1)/2) return vec4(0);
     float z = rawZ(at);
     float nz = max(1.0 - z*(1.0 - scene.projection.z/scene.projection.w), 1e-7);
     // Empty and distant background needs no bilateral lighting reconstruction.
-    if ((mode==0 || mode==3 || mode==8) && (z<=0.0 || z>=0.999999 || scene.projection.z>18000.0*nz))
+    if ((mode==0 || mode==3 || mode==10) && (z<=0.0 || z>=0.999999 || scene.projection.z>18000.0*nz))
         return vec4(relight(at,limit,z,nz,vec4(0.0),vec3(0.0),0.0,0.0),1.0);
     vec2 slope = vec2(gradient(at,ivec2(1,0),limit,z),gradient(at,ivec2(0,1),limit,z));
     float sigma = max(4e-7,nz * max(0.0025, 6.0*scene.projection.y/float(limit.y+1)));
@@ -157,12 +196,12 @@ vec4 relink_filter(ivec2 at) {
     vec4 normals = vec4(0.0);
     float weights = 0.0;
     float visibilityLoss = 0.0;
-    bool composite = mode==0 || mode==3 || mode==8;
+    bool composite = mode==0 || mode==3 || mode==10;
     ivec2 end = textureSize(inputImage,0)-1;
     bool rtSplit = scene.q.w>0.5 && scene.sun.w>0.5 && mode==0;
-    bool split = rtSplit || mode==8;
+    bool split = rtSplit || mode==10;
     int center = (limit.x+1)/2;
-    bool denoise = (!rtSplit || at.x>=center) && scene.q.w > 0.5 && (mode == 6 || mode == 7 || mode == 8 || mode <= 3);
+    bool denoise = (!rtSplit || at.x>=center) && scene.q.w > 0.5 && (mode == 6 || mode == 7 || mode == 10 || mode <= 3);
     int r = (scene.q.y < 0.5 ? 1 : 2) + (denoise ? 1 : 0);
     float spatial = denoise ? 0.061 : 0.105;
     // Even in split mode the interior is safe when the entire footprint
@@ -207,6 +246,9 @@ vec4 relink_filter(ivec2 at) {
         }
     }
     vec4 gi = sum / max(weights,0.12);
+#ifdef RELINK_BAKED_PROBES
+    if (mode == 8 || mode == 9) return vec4(gi.rgb,1.0);
+#endif
     if (mode == 1) return vec4(gi.rgb*4.0,1.0);
     if (mode == 2) return vec4(vec3(min(0.42,1.10*gi.a)),1.0);
     if (mode == 4) return vec4(gi.rgb*0.35,1.0);

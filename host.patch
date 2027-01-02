@@ -20,10 +20,10 @@ index a14c6e6..aee9809 100644
  	@mkdir -p $(dir $@)
  	$(CC) $(RTFLAGS) -c $< -o $@
 diff --git a/docs/RUNTIME-MOD-SHADERS.md b/docs/RUNTIME-MOD-SHADERS.md
-index da41c25..13f600d 100644
+index da41c25..fafe5a3 100644
 --- a/docs/RUNTIME-MOD-SHADERS.md
 +++ b/docs/RUNTIME-MOD-SHADERS.md
-@@ -163,3 +163,22 @@ Use the `gpuprof` control command for GPU measurements. Restart after changing s
+@@ -163,3 +163,95 @@ Use the `gpuprof` control command for GPU measurements. Restart after changing s
    同场叠加 Lua `rm.shader_patch(1, 0x7af34100, ...)` 时三者的 `applied` / `mod script patch` 日志均出现、无 shader 错误。
    证据：`evidence/p2/run195-pr45-merge.txt`、`run195-pr45-after.png`、`run195-pr45-replace.png`、`run195-pr45-merge.log.txt`。
  - 注意：pass 012 是最终合成着色器，因此修改它也会影响 HUD/菜单颜色（截图中 HUD 同样变色）；这是所选 shader 的作用域。其他 pass 的 shader 请按 `dump` 的 `shader-id` 选择。
@@ -46,6 +46,79 @@ index da41c25..13f600d 100644
 +alpha-blended geometry, then toggle the scene switch off and back on in F1.
 +The off interval should have no opaque split lines. While on, an opaque split
 +should have a matching early filter draw for the same frame and attachment pair.
++
++## Optional scene environment v1
++
++A filter owner can provide scene.environment.glsl. The host prepends its
++helpers to half, mix and the optional scene.probes.glsl. Lua reports this
++feature through rm.scene_environment_version(). No existing scene push
++constant changes. The host defines RELINK_ENVIRONMENT, provides a linearly
++filtered sceneProbes sampler at binding 4, and a std140 block env at binding
++5. All fields are vec4, in the following order.
++
++- right, down, forward hold world axes of view space in xyz, and the
++  world's camera x, y, z coordinates in their respective w components.
++- stage contains kind (0 unknown, 1 quest, 2 town), map or town, area,
++  and quest night flag. Values are sampled with the GU camera.
++- delta contains camera movement in 128-unit world cells and history validity.
++- light contains scene_35 through scene_38. light.w becomes zero when
++  the cache is unavailable. material.xyz carries scene_39 through scene_41.
++- key contains the world-space key direction before normalization and scene_42.
++- lens carries inverse focal lengths and the projected UV jitter offset.
++
++The optional probe stage writes a 512 by 192 RGBA16F image using the
++ordinary relink_filter entry point before normals. inputImage and sceneDepth
++are opaque scene color and depth. sceneProbes reads the previous atlas
++during this stage, and its new output during half and mix. Do not sample
++history with invalid delta.w. The stage runs for composite, indirect light
++and shadow views with a known location, active environment and nonzero
++probe strength when the corresponding effect is in use.
++
++An optional <id>.frag.env.glsl runs after the original fragment code.
++Declare the same std140 layout explicitly at set 1 binding 24. Material
++delta.xy is framebuffer size and material.w the left split boundary.
++Inactive material draws get a zero block. Preserve stock alpha, guard the
++effect on light.x and handle the split. Explicit stage edits take priority.
++
++### Asynchronous map probes (Scene FX 10)
++
++Environment interface version 2 keeps the same first nine vec4s. A filter
++can opt in with an #ifdef RELINK_BAKED_PROBES guard in scene.environment.glsl.
++Binding 6 is then a filtered sampler3D named sceneBaked in the probe, half
++and mix stages. Material hooks continue to use the prefix only. The added
++fields in env follow lens.
++
++- baked.xyz is the world-space center of cell zero and baked.w is the
++  isotropic spacing. The lattice spans 64 x 32 x 64 cells in world XYZ.
++- bakeCtrl.x is the effective fade times scene_44. Do not read the texture
++  or divide by the spacing when this value is zero. bakeCtrl.y fades in
++  the rest of the volume after the first local computation.
++- bakeCenter.xyz is the first preview's center in grid coordinates. The
++  preview reaches 12 cells horizontally and 6 vertically in either direction.
++
++Use (grid.xzy + 0.5) / 64 for indirect RGB and sky visibility. Add 0.5 to
++the third texture coordinate for the blocked direction moment and validity.
++Reject samples outside the lattice. Divide interpolated texels by nonzero
++validity before remapping the moment's RGB from [0,1] to [-1,1]. This is
++low-frequency, single-bounce terrain shading. The live atlas remains separate.
++
++The worker follows the mounted main stage ARC and uses a versioned cache in
++cache/light-reconstruction. It never runs Vulkan commands. Only the recording
++thread uploads a completed snapshot, reusing a 1 MiB RGBA8 3D image. Changing
++the location discards pending results. scene_43 enables baking and scene_44
++controls the blend. Both require scene_35. For opted-in filters, scene_45
++values 1 and 2 request debug scene.q.x values 8 and 9, with ray query, post
++and NR skipped. Check the presence of rm.scene_bake_status before opting in
++from Lua. Status codes are 0 idle, 1 working, 2 local ready, 3 baked, 4 hit,
++5 memory only, -1 missing and -2 failed. rm.scene_bake_refresh requests a
++fresh bake for the active area. Failed requests leave live lighting available.
++
++Optional integration tests use a local, extracted copy of the game. Compile
++tests/test_probe_bake.c with runtime/nvn/vulkan/probe_bake.c, include the
++Vulkan source directory and link zlib. Run with ROMFS CACHE KIND MAP AREA NIGHT.
++For cancellation and publication use tests/test_probe_worker.c with both
++probe_bake.c and probe_worker.c, zlib and pthreads. Run with ROMFS as the only
++argument from a fresh, writable test directory. This test writes its own cache.
 diff --git a/docs/SCENE-NR-033.md b/docs/SCENE-NR-033.md
 new file mode 100644
 index 0000000..2a9a702
@@ -85,6 +158,64 @@ index 0000000..2a9a702
 +Status is 0 before evaluation, 1 for a successful evaluation, -1 for missing
 +components, -2 for unsupported device, -3 for runtime failure and -4 for
 +unsupported colour. Check the requested controls as well as the last status.
+diff --git a/runtime/camera_jitter.h b/runtime/camera_jitter.h
+index 8f5fa9b..87cd8c6 100644
+--- a/runtime/camera_jitter.h
++++ b/runtime/camera_jitter.h
+@@ -14,6 +14,8 @@ typedef struct {
+     float near, far, fovy;     // clip planes (world units), vertical field of view (radians)
+     uint32_t cam;              // the camera object (guest address)
+     float target_distance;     // distance from eye to the camera's look-at point in world units
++    // GU scene snapshot belongs to this camera, not the later submitting thread.
++    uint32_t scene_kind, scene_location, scene_area;  // kind 0 unknown, 1 quest, 2 town
+ } CamRecord;
+ 
+ void camjit_init(void);  // hooks (only with [Upscaler] FSR = On)
+diff --git a/runtime/hle/camera_jitter.c b/runtime/hle/camera_jitter.c
+index adbd64c..bd4f318 100644
+--- a/runtime/hle/camera_jitter.c
++++ b/runtime/hle/camera_jitter.c
+@@ -144,6 +144,32 @@ static void lookat_at(Cpu *c, uint32_t fn) {
+     pthread_mutex_unlock(&g_lock);
+ }
+ 
++// Same GU 1.4.0 fields as gu-bindings scene::runtime and presence.c.
++// Only copy scalar values here. Never pass guest pointers to the renderer.
++static bool scene_object(uint32_t a) {
++    return a >= 0x08000000u && a < 0xf0000000u && !(a & 3);
++}
++static void camera_location(CamRecord *r) {
++    uint32_t gc = LD32(0x1a8ca48u);
++    if (!scene_object(gc)) return;
++    uint32_t mode = LD32(gc + 28);
++    if (mode == 5 || mode == 6 || mode == 8) {
++        uint32_t manager = LD32(0x1a8ad90u);
++        if (!scene_object(manager)) return;
++        uint32_t desc = LD32(manager + 164);
++        if (!scene_object(desc) || !LD32(desc + 8)) return;
++        unsigned stage = LD8(desc + 16);
++        if (stage >= 200 || !(stage % 100)) return;
++        r->scene_kind = 1;
++        r->scene_location = stage;
++        r->scene_area = LD8(gc + 73);
++    } else if (mode >= 2 && mode <= 4 && LD8(gc + 76) < 8) {
++        r->scene_kind = 2;
++        r->scene_location = LD8(gc + 76);
++        r->scene_area = LD8(gc + 77);
++    }
++}
++
+ static void projection_at(Cpu *c, uint32_t fn) {
+     uint32_t out = c->r[0], cam = c->r[1];
+     fnhook_call_original(c, fn);
+@@ -171,6 +197,7 @@ static void projection_at(Cpu *c, uint32_t fn) {
+     r->target_distance = sqrtf(dx*dx + dy*dy + dz*dz);
+     r->fovy = m[5] > 0 ? 2.0f * atanf(1.0f / m[5]) : 1.0f;
+     r->cam = cam;
++    camera_location(r);
+     uint64_t seq = g_seq;
+     r->gpu8 = m[8] - 2.0f * jx / (float)g_rw;
+     r->gpu9 = m[9] + 2.0f * jy / (float)g_rh;
 diff --git a/runtime/nvn/scene_pass.h b/runtime/nvn/scene_pass.h
 index 5c21875..c1099c8 100644
 --- a/runtime/nvn/scene_pass.h
@@ -119,10 +250,18 @@ index 5c21875..c1099c8 100644
  // transition to a colour-only post pass also closes the opaque scene.
  // Target switches sharing depth and attachment feedback are continuations.
 diff --git a/runtime/nvn/vulkan/device.c b/runtime/nvn/vulkan/device.c
-index d64cc5b..e3f1b61 100644
+index d64cc5b..e371dd9 100644
 --- a/runtime/nvn/vulkan/device.c
 +++ b/runtime/nvn/vulkan/device.c
-@@ -319,7 +319,7 @@ static void create_device(void) {
+@@ -20,6 +20,7 @@
+ #include <unistd.h>
+ 
+ #include "runtime_mod.h"
++#include "probe_bake.h"
+ void vk_scene_present(void);  // exec.c
+ #include "../../config.h"
+ #ifdef MHGU_OHOS
+@@ -319,7 +320,7 @@ static void create_device(void) {
      vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
      VkExtensionProperties *ep = calloc(ne, sizeof *ep);
      vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
@@ -131,7 +270,7 @@ index d64cc5b..e3f1b61 100644
      uint32_t n_ext = 0;
      ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
      bool no_astc = vk_compat("MHGU_VK_NO_ASTC"), no_border = vk_compat("MHGU_VK_NO_CUSTOM_BORDER");
-@@ -365,6 +365,13 @@ static void create_device(void) {
+@@ -365,6 +366,13 @@ static void create_device(void) {
          has_ext(ep, ne, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
          has_ext(ep, ne, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
          has_ext(ep, ne, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
@@ -145,7 +284,7 @@ index d64cc5b..e3f1b61 100644
      free(ep);
  
      // optional features: whatever the GPU has of what the backend can use
-@@ -524,9 +531,28 @@ static void create_device(void) {
+@@ -524,9 +532,28 @@ static void create_device(void) {
              .pNext = &rq, .accelerationStructure = VK_TRUE};
          f.pNext = &accel;
      }
@@ -174,7 +313,7 @@ index d64cc5b..e3f1b61 100644
      if (created != VK_SUCCESS && g_vk.ray_query) {
          LOG("[vk] optional ray query device rejected (%d), retrying without it\n", (int)created);
          f.pNext = rq.pNext;
-@@ -573,7 +599,7 @@ static void create_device(void) {
+@@ -573,7 +600,7 @@ static void create_device(void) {
  
      VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
                                   .vulkanApiVersion = g_vk.api11 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_2};
@@ -183,7 +322,7 @@ index d64cc5b..e3f1b61 100644
      VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
      vk_steps_init(vk_compat("MHGU_GPU_STEPS"));
  
-@@ -1598,11 +1624,14 @@ static void exit_handler(void) {
+@@ -1598,14 +1625,18 @@ static void exit_handler(void) {
      if (g_vk.dev) {
          vk_fg_flush();
          if (vk_fg_idle()) {  // (else the pacer owns the queue)
@@ -201,8 +340,12 @@ index d64cc5b..e3f1b61 100644
          }
          pipeline_cache_save();
      }
++    lr_shutdown();
+     handshake_shutdown();  // (close the B4-min handshake's virtual UDP socket; a later report formats handshake:null)
+     runtime_mods_shutdown();  // (close Lua states, clear RM hook bits; before the engine modules)
+     engine_modules_shutdown();  // (its own atexit handler was registered before this one, so it would never run)
 diff --git a/runtime/nvn/vulkan/exec.c b/runtime/nvn/vulkan/exec.c
-index 6bba6c3..78649f5 100644
+index 6bba6c3..b78d769 100644
 --- a/runtime/nvn/vulkan/exec.c
 +++ b/runtime/nvn/vulkan/exec.c
 @@ -1838,7 +1838,12 @@ static VkImageView scene_color_view, scene_depth_view;
@@ -241,7 +384,69 @@ index 6bba6c3..78649f5 100644
              gp_mark("  Runtime Mod scene filter");
              ss_forget();
          }
-@@ -5439,6 +5444,26 @@ static void draw(CmdRec *r, bool indexed) {
+@@ -3097,7 +3102,7 @@ static void save_mod_shader_id(const char *src, uint64_t id, int stage, const ch
+ }
+ 
+ static bool shader_bindings_compatible(const uint32_t *stock, size_t stock_words,
+-                                       const uint32_t *edited, size_t edited_words) {
++                                       const uint32_t *edited, size_t edited_words, bool environment) {
+     VkBindingInfo expected[MAX_BIND], actual[MAX_BIND];
+     int expected_count = vk_reflect(stock, stock_words, expected, MAX_BIND);
+     int actual_count = vk_reflect(edited, edited_words, actual, MAX_BIND);
+@@ -3105,6 +3110,9 @@ static bool shader_bindings_compatible(const uint32_t *stock, size_t stock_words
+     for (int i = 0; i < actual_count; i++) {
+         for (int j = 0; j < i; j++)
+             if (actual[i].set == actual[j].set && actual[i].binding == actual[j].binding) return false;
++        // Opt-in material stages have exactly one additional read-only block.
++        if (environment && actual[i].set == 1 && actual[i].binding == 24 &&
++            actual[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) continue;
+         int j = 0;
+         while (j < expected_count && (actual[i].set != expected[j].set ||
+                actual[i].binding != expected[j].binding || actual[i].type != expected[j].type)) ++j;
+@@ -3131,7 +3139,7 @@ static uint32_t *compile_modded_shader(const char *stock, int stage, unsigned hd
+         vk_glsl_to_spirv(hdr_source ? hdr_source : source, stage, edit->owner, &edited_words) : NULL;
+     free(hdr_source);
+     free(source);
+-    bool accepted = recompiled && shader_bindings_compatible(base, *words, recompiled, edited_words);
++    bool accepted = recompiled && shader_bindings_compatible(base, *words, recompiled, edited_words, edit->environment);
+     LOG("[shader-mod] %s %016llx.%s %s\n", edit->owner, (unsigned long long)id,
+         shader_stage_name(stage), accepted ? "applied" : "rejected, using stock stage");
+     if (!accepted) {
+@@ -4932,6 +4940,33 @@ static VkDescriptorSet stage_set(int nbinds, const VkBindingInfo *binds, VkDescr
+             w[n].pBufferInfo = &bi[n];
+         } else if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b->binding == 18) {  // rscale: after the textures (below)
+             rs_write = n;
++        } else if (set == 1 && b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b->binding == 24) {
++            // Lighting parameters for opt-in GU material stages. A neutral block
++            // keeps disabled filters, menu passes and multisampled frames intact.
++            static uint64_t last_frame = UINT64_MAX;
++            static SceneEnvironment material;
++            SceneEnvironment env = {0};
++            if (!sf.failed && pass_samples == 1 && scene_depth_view && filter_pass && st.ds[0] &&
++                !vk_exiting() && rm_render_scene_enabled()) {
++                // Scene and UI snapshots are taken once, not per patch of grass.
++                if (last_frame != g_present_count) {
++                    float s[RM_SCENE_PARAMS];
++                    CamRecord cam;
++                    material = (SceneEnvironment){0};
++                    if (rm_render_scene_options(s) && s[35] > 0 && (s[4] == 0 || s[4] == 3) &&
++                        camjit_latest(&cam) && g_present_count <= cam.present + 1 &&
++                        cam.proj[0] > 0 && cam.proj[5] > 0 && cam.near > 0 && cam.far > cam.near) {
++                        scene_environment_init(&material, &cam, s);
++                        material.material[3] = s[4] == 3 ? (float)(pass_w/2) : 0;
++                        material.delta[0] = (float)pass_w;
++                        material.delta[1] = (float)pass_h;
++                    }
++                    last_frame = g_present_count;
++                }
++                env = material;
++            }
++            bi[n] = ubo_span(vk_transient_copy(&env, sizeof env, 256), sizeof env);
++            w[n].pBufferInfo = &bi[n];
+         } else if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b->binding == HDR_PARAMS_BINDING) {  // (hdr.c)
+             float hp[HDR_NPARAMS];
+             vk_hdr_params(hp);
+@@ -5439,6 +5474,26 @@ static void draw(CmdRec *r, bool indexed) {
          last_prog = st.program;
      }
      if (st.rt_dirty) vk_end_pass();  // (MSAA: the ending pass marks its targets for resolving before they are read)
@@ -293,38 +498,999 @@ index b89fc24..9a9cfcb 100644
      const float *m = c->view;
      for (int j = 0; j < 3; j++) e[j] = -(m[12] * m[j * 4] + m[13] * m[j * 4 + 1] + m[14] * m[j * 4 + 2]);
 diff --git a/runtime/nvn/vulkan/mod_shaders.c b/runtime/nvn/vulkan/mod_shaders.c
-index e979738..6f1b394 100644
+index e979738..abf8b33 100644
 --- a/runtime/nvn/vulkan/mod_shaders.c
 +++ b/runtime/nvn/vulkan/mod_shaders.c
-@@ -77,8 +77,11 @@ static void load_scene_filter(const char *id, const char *dir) {
+@@ -27,7 +27,8 @@ static bool rule_name(const char *name, ShaderRule *rule) {
+     else if (!strncmp(stage, "comp.", 5)) rule->stage = STAGE_COMPUTE;
+     else return false;
+     const char *mode = stage + 5;
+-    rule->edit.after = !strcmp(mode, "after.glsl");
++    rule->edit.environment = rule->stage == STAGE_FRAGMENT && !strcmp(mode, "env.glsl");
++    rule->edit.after = rule->edit.environment || !strcmp(mode, "after.glsl");
+     return rule->edit.after || !strcmp(mode, "replace.glsl");
+ }
+ 
+@@ -77,8 +78,14 @@ static void load_scene_filter(const char *id, const char *dir) {
      free((void *)filter.mix);
      free((void *)filter.normal);
      free((void *)filter.post);
++    free((void *)filter.environment);
++    free((void *)filter.probes);
 +    static const char marker[] = "#define RELINK_FILTER_OPAQUE 1";
 +    const size_t len = sizeof marker - 1;
 +    bool early = !strncmp(half, marker, len) && (half[len] == '\r' || half[len] == '\n');
      filter = (RmSceneFilter){owner, half, mix, read_source(dir, "scene.normal.glsl"),
 -                            read_source(dir, "scene.post.glsl")};
-+                            read_source(dir, "scene.post.glsl"), early};
++                            read_source(dir, "scene.post.glsl"), early,
++                            read_source(dir, "scene.environment.glsl"), read_source(dir, "scene.probes.glsl")};
      rt_log("[shader-mod] %s registered scene filter\n", id);
  }
  
+@@ -93,6 +100,7 @@ void rm_shader_load(const char *id, const char *directory) {
+     while ((item = readdir(folder))) {
+         ShaderRule rule = {0};
+         if (!rule_name(item->d_name, &rule)) continue;
++        if (rule.edit.environment && (!filter.environment || !filter.owner || strcmp(filter.owner, id))) continue;
+         ShaderRule *slot = NULL;
+         for (size_t i = 0; i < n_rules; ++i) {
+             if (rules[i].hash == rule.hash && rules[i].stage == rule.stage) {
+@@ -100,6 +108,8 @@ void rm_shader_load(const char *id, const char *directory) {
+                 break;
+             }
+         }
++        // A material enhancement is optional. Never evict another mod's explicit stage.
++        if (slot && rule.edit.environment && !slot->edit.environment) continue;
+         // If a mod supplies both modes for one stage, replace takes precedence.
+         if (slot && !strcmp(slot->edit.owner, id) && !slot->edit.after) continue;
+         char *source = read_source(dir, item->d_name);
+@@ -131,7 +141,11 @@ bool rm_shader_enabled(void) { return n_rules > 0; }
+ 
+ const RmShader *rm_shader_find(int stage, uint64_t hash) {
+     for (size_t i = 0; i < n_rules; ++i)
+-        if (rules[i].stage == stage && rules[i].hash == hash) return &rules[i].edit;
++        if (rules[i].stage == stage && rules[i].hash == hash) {
++            const RmShader *e = &rules[i].edit;
++            if (e->environment && (!filter.environment || strcmp(e->owner, filter.owner))) return NULL;
++            return e;
++        }
+     return NULL;
+ }
+ 
 diff --git a/runtime/nvn/vulkan/mod_shaders.h b/runtime/nvn/vulkan/mod_shaders.h
-index e2452dc..e074978 100644
+index e2452dc..ade8aa3 100644
 --- a/runtime/nvn/vulkan/mod_shaders.h
 +++ b/runtime/nvn/vulkan/mod_shaders.h
-@@ -18,5 +18,6 @@ char *rm_shader_wrap(const char *stock, const RmShader *edit);
+@@ -5,7 +5,7 @@
+ 
+ typedef struct {
+     const char *owner, *source;
+-    bool after;
++    bool after, environment;
+ } RmShader;
+ 
+ // Load once on the game thread, before guest rendering starts. Shader workers
+@@ -18,5 +18,7 @@ char *rm_shader_wrap(const char *stock, const RmShader *edit);
  // A matched pair is owned by one mod for the life of the renderer.
  typedef struct {
      const char *owner, *half, *mix, *normal, *post;
 +    bool opaque;
++    const char *environment, *probes;
  } RmSceneFilter;
  const RmSceneFilter *rm_scene_filter(void);
+diff --git a/runtime/nvn/vulkan/probe_bake.c b/runtime/nvn/vulkan/probe_bake.c
+new file mode 100644
+index 0000000..97b405a
+--- /dev/null
++++ b/runtime/nvn/vulkan/probe_bake.c
+@@ -0,0 +1,438 @@
++// CPU-only probe baker, shared with the offline regression runner.
++// Static stage MOD triangle strips -> temporary fine occupancy -> hemispherical
++// integration. The persistent result is illumination, not a surface mesh.
++#include "probe_bake.h"
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <zlib.h>
++#ifdef _WIN32
++#include <windows.h>
++#include <direct.h>
++#endif
++
++enum { X = 2*LR_WIDTH, Y = 2*LR_HEIGHT, Z = X, MAX_ARCHIVE = 192<<20, MAX_RAW = 24<<20 };
++enum { MOD = 0x58a15856, MRL = 0x2749c8a8, TEX = 0x241f5deb };
++typedef struct { float v[3]; } V;
++typedef struct { uint8_t rgb[3], opacity; } Voxel;
++typedef struct { V color; float opacity; } Surface;
++typedef struct { const uint8_t *p; size_t n; } Bytes;
++typedef struct {
++    Bytes arc, mod, mrl;
++    unsigned count;
++    Surface *materials;
++    Voxel *grid;
++    LrVolume *out;
++    unsigned triangles, pixels;
++    LrCancel cancel;
++    void *ctx;
++} World;
++
++static uint16_t u16(const uint8_t *p) { uint16_t n; memcpy(&n,p,2); return n; }
++static uint32_t u32(const uint8_t *p) { uint32_t n; memcpy(&n,p,4); return n; }
++static V point(const uint8_t *p) { V v; memcpy(&v,p,12); return v; }
++static float clampf(float x, float lo, float hi) { return fminf(hi,fmaxf(lo,x)); }
++static uint8_t quant(float x) { return (uint8_t)(clampf(x,0,1)*255.f+0.5f); }
++static bool fits(Bytes b, uint32_t off, uint64_t n) { return off <= b.n && n <= b.n-off; }
++static bool valid(V v) {
++    for (int k=0;k<3;k++) if (!(fabsf(v.v[k]) < 500000.f)) return false;
++    return true;
++}
++
++bool lr_area_path(const LrArea *a, char path[128]) {
++    if (a->area > 99 || a->night > 1) return false;
++    if (a->kind == 1 && a->map && a->map <= 99)
++        snprintf(path,128,"nativeNX/arc/stage/m%02u%c/a%02u.arc",a->map,a->night?'n':'d',a->area);
++    else if (a->kind == 2 && a->map <= 7 && !a->night)
++        snprintf(path,128,"nativeNX/arc/village/v%02u/a%02u.arc",a->map,a->area);
++    else return false;
++    return true;
++}
++
++static Bytes read_arc(const char *path) {
++    FILE *f = fopen(path,"rb");
++    if (!f) return (Bytes){0};
++    long n = fseek(f,0,SEEK_END) ? -1 : ftell(f);
++    rewind(f);
++    uint8_t *p = n >= 12 && n <= MAX_ARCHIVE ? malloc(n) : NULL;
++    if (p && (fread(p,1,n,f)!=(size_t)n || memcmp(p,"ARC\0",4) || u16(p+4)!=17 ||
++              u16(p+6)>4096 || 12+80*u16(p+6)>n)) { free(p); p=NULL; }
++    fclose(f);
++    return (Bytes){p,p ? (size_t)n : 0};
++}
++
++static Bytes resource(World *w, const char *name, unsigned type) {
++    for (unsigned i=0;i<u16(w->arc.p+6);++i) {
++        const uint8_t *e=w->arc.p+12+80*i;
++        if (u32(e+64)!=type || strncmp((const char *)e,name,64)) continue;
++        unsigned bytes=u32(e+68), off=u32(e+76);
++        uLongf n=u32(e+72)&0x1fffffff;
++        if (!bytes || !n || n>MAX_RAW || !fits(w->arc,off,bytes)) break;
++        uint8_t *dst=malloc(n);
++        if (!dst) break;
++        if (n==bytes) memcpy(dst,w->arc.p+off,n);
++        else if (uncompress(dst,&n,w->arc.p+off,bytes)!=Z_OK || n!=(u32(e+72)&0x1fffffff)) {
++            free(dst); break;
++        }
++        return (Bytes){dst,n};
++    }
++    return (Bytes){0};
++}
++
++// Use the game's coarsest BC mip for the diffuse colour. A neutral material is
++// safer than guessing a swizzle when an override has a different TEX layout.
++static V albedo(Bytes b) {
++    V neutral={{0.47f,0.47f,0.47f}};
++    if (b.n<28 || memcmp(b.p,"TEX\0",4)) return neutral;
++    unsigned mips=b.p[8]&63, fmt=b.p[13];
++    if (mips<3 || mips>16 || !fits(b,20,mips*4) || (fmt!=0x13 && fmt!=0x17 && fmt!=0x15)) return neutral;
++    uint64_t addr=20+4*mips+(uint64_t)u32(b.p+20+4*(mips-1))+(fmt==0x13 ? 0 : 8);
++    if (addr+8>b.n) return neutral;
++    const uint8_t *bc=b.p+addr;
++    unsigned a=u16(bc), c=u16(bc+2), sel=bc[4]&3;
++    float f=sel==0 ? 0 : sel==1 ? 1 : (a<=c && fmt==0x13) ? 0.5f : (sel-1)/3.f;
++    V mean;
++    for (int k=0;k<3;k++) {
++        unsigned sh=k==0?11:k==1?5:0, mask=k==1?63:31;
++        mean.v[k]=(((a>>sh)&mask)*(1-f)+((c>>sh)&mask)*f)/mask;
++    }
++    return mean;
++}
++
++static bool materials(World *w) {
++    Bytes m=w->mod,b=w->mrl;
++    if (m.n<112 || memcmp(m.p,"MOD\0",4) || u16(m.p+4)!=212 || u16(m.p+6)) return false;
++    w->count=u16(m.p+10);
++    uint32_t names=u32(m.p+44);
++    if (!w->count || w->count>1024 || !fits(m,names,128*w->count)) return false;
++    w->materials=calloc(w->count,sizeof(Surface));
++    if (!w->materials) return false;
++    bool have=b.n>=28 && !memcmp(b.p,"MRL\0",4) && u32(b.p+8)<=1024 && u32(b.p+12)<=1024 &&
++              fits(b,u32(b.p+24),60*u32(b.p+8)) && fits(b,28,76*u32(b.p+12));
++    V colors[1024]={0};
++    bool decoded[1024]={0};
++    for (unsigned i=0;i<w->count;i++) {
++        if (w->cancel(w->ctx)) return false;
++        Surface *s=&w->materials[i];
++        *s=(Surface){.color={{0.47f,0.47f,0.47f}},.opacity=1};
++        if (!have) continue;
++        const uint8_t *name=m.p+names+128*i;
++        uint32_t id=(uint32_t)crc32(0,name,strnlen((const char*)name,128))^0xffffffffu;
++        for (unsigned j=0;j<u32(b.p+8);j++) {
++            const uint8_t *row=b.p+u32(b.p+24)+60*j;
++            if (id!=u32(row+4)) continue;
++            unsigned cmd=u32(row+52), bytes=u32(row+8);
++            if (!fits(b,cmd,bytes) || bytes>16384) break;
++            for (unsigned k=0;k+8<=bytes;k+=4) {
++                if (u32(b.p+cmd+k)!=0x371dcdc3) continue;
++                unsigned t=u32(b.p+cmd+k+4)-1;
++                if (t>=u32(b.p+12)) break;
++                char path[65]={0};
++                memcpy(path,b.p+40+76*t,64);
++                const char *label=strrchr(path,'\\');
++                label=label ? label+1 : path;
++                if (strstr(label,"enkei") || strstr(label,"sky") || strstr(label,"tenkyu") ||
++                    strstr(label,"kage") || strstr(label,"mizu") || strstr(label,"water") ||
++                    strstr(label,"far0") || strstr(label,"mist") || strstr(label,"sea0") ||
++                    strstr(label,"kumo") || strstr(label,"_IKARI")) { s->opacity=0; break; }
++                if (strstr(label,"leaf") || strstr(label,"kusa") || strstr(label,"tuta")) s->opacity=0.33f;
++                if (!decoded[t]) {
++                    Bytes tex=resource(w,path,TEX);
++                    colors[t]=albedo(tex);
++                    free((void*)tex.p);
++                    decoded[t]=true;
++                }
++                s->color=colors[t];
++                break;
++            }
++            break;
++        }
++    }
++    return true;
++}
++
++// Static meshes use float3 positions, a local strip index base and 0xffff
++// restarts. Other layouts, translucent decals and separate moving props stay
++// in the real-time path. The grid is anchored to the area, never the camera.
++typedef struct {
++    const uint8_t *vb, *ib;
++    unsigned stride, base, count, indices;
++    Surface surface;
++} Mesh;
++static bool mesh_view(World *w, unsigned index, Mesh *mesh) {
++    Bytes b=w->mod;
++    const uint8_t *r=b.p+u32(b.p+48)+48*index;
++    unsigned material=u16(r+5)>>4, n=u16(r+2), stride=r[10], start=u32(r+12);
++    unsigned first=u32(r+24), indices=u32(r+28);
++    if (n<3 || material>=w->count || stride<20 || stride>64 || start>65535 || indices<3 || indices>500000) return false;
++    uint64_t vb=(uint64_t)u32(b.p+52)+u32(r+16)+(uint64_t)start*stride;
++    uint64_t ib=(uint64_t)u32(b.p+56)+first*2ull;
++    if (vb+stride*n>b.n || ib+indices*2>b.n) return false;
++    Surface surf=w->materials[material];
++    if (surf.opacity==0 || (r[9]>=2 && surf.opacity==1)) return false;
++    if (r[9]==1) surf.opacity=fminf(surf.opacity,0.43f);
++    *mesh=(Mesh){b.p+vb,b.p+ib,stride,start,n,indices,surf};
++    return true;
++}
++
++static int quantile(const unsigned *bins, unsigned target) {
++    unsigned sum=0;
++    for (int i=0;i<512;i++) if ((sum+=bins[i])>=target) return i-256;
++    return 255;
++}
++static bool bounds(World *w) {
++    unsigned bins[3][512]={0}, total=0, work=0;
++    unsigned n=u16(w->mod.p+8);
++    if (!n || n>4096 || !fits(w->mod,u32(w->mod.p+48),48*n)) return false;
++    for (unsigned i=0;i<n;i++) {
++        Mesh mesh;
++        if (!mesh_view(w,i,&mesh)) continue;
++        if ((work+=mesh.count)>1500000) return false;
++        for (unsigned j=0;j<mesh.count;j++) {
++            V p=point(mesh.vb+j*mesh.stride);
++            if (!valid(p) || fabsf(p.v[0])>12288 || fabsf(p.v[2])>12288 || fabsf(p.v[1])>7168) continue;
++            for (int k=0;k<3;k++) bins[k][256+(int)floorf(p.v[k]/128)]++;
++            total++;
++        }
++    }
++    if (total<12) return false;
++    float center[3], step=128;
++    for (int k=0;k<3;k++) {
++        int lo=quantile(bins[k],1+total/50);
++        int hi=quantile(bins[k],total-total/50)+1;
++        center[k]=(hi+lo)*64.f;
++        step=fmaxf(step,128.f*(hi-lo)/(k==1 ? LR_HEIGHT-6 : LR_WIDTH-6));
++    }
++    step=ceilf(step/16)*16;
++    for (int k=0;k<3;k++)
++        w->out->origin[k]=(roundf(center[k]/step)-(k==1 ? LR_HEIGHT : LR_WIDTH)*0.5f+0.5f)*step;
++    w->out->spacing=step;
++    return true;
++}
++
++static void raster(World *w, V a, V b, V c, Voxel lit) {
++    if (!valid(a) || !valid(b) || !valid(c)) return;
++    const int dims[3]={X,Y,Z};
++    for (int k=0;k<3;k++) {
++        float off=w->out->origin[k], inv=2.f/w->out->spacing;
++        a.v[k]=(a.v[k]-off)*inv+0.5f;
++        b.v[k]=(b.v[k]-off)*inv+0.5f;
++        c.v[k]=(c.v[k]-off)*inv+0.5f;
++        if (fmaxf(a.v[k],fmaxf(b.v[k],c.v[k]))<-.5f ||
++            fminf(a.v[k],fminf(b.v[k],c.v[k]))>dims[k]-.5f) return;
++        b.v[k]-=a.v[k]; c.v[k]-=a.v[k];
++    }
++    // Rasterize along the largest projected area, including vertical walls.
++    float best=0,det=0;
++    int z=0;
++    for (int k=0;k<3;k++) {
++        int u=(k+1)%3,v=(k+2)%3;
++        float d=b.v[u]*c.v[v]-b.v[v]*c.v[u];
++        if (fabsf(d)>best) { best=fabsf(d); det=d; z=k; }
++    }
++    if (best<0.001f) return;
++    int x=(z+1)%3, y=(z+2)%3;
++    int lo[3],hi[3],p[3];
++    for (int k=0;k<3;k++) {
++        lo[k]=(int)fmaxf(0,ceilf(a.v[k]+fminf(0,fminf(b.v[k],c.v[k]))));
++        hi[k]=(int)fminf(dims[k]-1,floorf(a.v[k]+fmaxf(0,fmaxf(b.v[k],c.v[k]))));
++    }
++    if (lo[x]>hi[x] || lo[y]>hi[y]) return;
++    w->pixels+=(hi[x]-lo[x]+1)*(hi[y]-lo[y]+1);
++    for (p[y]=lo[y];p[y]<=hi[y];p[y]++) for (p[x]=lo[x];p[x]<=hi[x];p[x]++) {
++        float dx=p[x]-a.v[x],dy=p[y]-a.v[y];
++        float u=(dx*c.v[y]-dy*c.v[x])/det, v=(dy*b.v[x]-dx*b.v[y])/det;
++        if (u<0 || v<0 || u+v>1.00001f) continue;
++        p[z]=(int)floorf(a.v[z]+u*b.v[z]+v*c.v[z]+.5f);
++        if ((unsigned)p[z]>=(unsigned)dims[z]) continue;
++        Voxel *dst=&w->grid[(p[1]*Z+p[2])*X+p[0]];
++        if (dst->opacity<=lit.opacity) *dst=lit;
++    }
++    w->triangles++;
++}
++
++static bool voxelize(World *w) {
++    unsigned work=0;
++    for (unsigned i=0;i<u16(w->mod.p+8);i++) {
++        if (w->cancel(w->ctx)) return false;
++        Mesh m;
++        if (!mesh_view(w,i,&m)) continue;
++        if ((work+=m.indices)>2400000) return false;
++        unsigned a=UINT32_MAX,b=UINT32_MAX;
++        for (unsigned j=0;j<m.indices;j++) {
++            unsigned token=u16(m.ib+2*j);
++            unsigned c=token==65535 ? UINT32_MAX : token-m.base;
++            if (a<m.count && b<m.count && c<m.count && a!=b && b!=c && a!=c) {
++                const uint8_t *p=m.vb+a*m.stride,*q=m.vb+b*m.stride,*r=m.vb+c*m.stride;
++                Voxel lit={.opacity=quant(m.surface.opacity)};
++                for (int k=0;k<3;k++) {
++                    int off=m.stride-4+k;
++                    float painted=(p[off]+q[off]+r[off])/381.f;
++                    lit.rgb[k]=quant(m.surface.color.v[k]*(0.22f+0.78f*clampf(painted,0,1.15f)));
++                }
++                raster(w,point(p),point(q),point(r),lit);
++                if (w->pixels>48000000) return false;
++            }
++            a=b; b=c;
++        }
++    }
++    return w->triangles>0;
++}
++
++enum { SKY=24, RAYS=40, STEPS=32 };
++typedef struct { V dir; int8_t dx[STEPS],dy[STEPS],dz[STEPS]; } Ray;
++
++static void directions(Ray rays[RAYS]) {
++    for (int i=0;i<RAYS;i++) {
++        float y=i<SKY ? (i+0.5f)/SKY : -(i-SKY+0.5f)/(RAYS-SKY);
++        float r=sqrtf(1-y*y), a=i*2.39996323f;
++        Ray *ray=&rays[i];
++        ray->dir=(V){{r*cosf(a),y,r*sinf(a)}};
++        for (int j=0;j<STEPS;j++) {
++            float t=1.35f+j*0.94f;
++            ray->dx[j]=(int8_t)floorf(1+t*ray->dir.v[0]);
++            ray->dy[j]=(int8_t)floorf(1+t*y);
++            ray->dz[j]=(int8_t)floorf(1+t*ray->dir.v[2]);
++        }
++    }
++}
++
++static void integrate(World *w, const Ray rays[RAYS], int x,int y,int z) {
++    float blocked=0, moment[3]={0}, irradiance[3]={0};
++    for (int i=0;i<RAYS;i++) {
++        const Ray *ray=&rays[i];
++        float through=1.f;
++        int last=-1;
++        for (int j=0;j<STEPS;j++) {
++            int a=2*x+ray->dx[j], b=2*y+ray->dy[j], c=2*z+ray->dz[j];
++            if ((unsigned)a>=X || (unsigned)b>=Y || (unsigned)c>=Z) break;
++            int loc=(b*Z+c)*X+a;
++            if (last==loc) continue;
++            last=loc;
++            Voxel surface=w->grid[loc];
++            if (!surface.opacity) continue;
++            float loss=through*(surface.opacity/255.f);
++            float falloff=1.f/(1.f+j*j*0.0075f);
++            if (i<SKY) {
++                float f=loss*(0.45f+0.55f*falloff)*(0.5f+ray->dir.v[1])/SKY;
++                blocked+=f;
++                for (int k=0;k<3;k++) moment[k]+=f*ray->dir.v[k];
++            }
++            for (int k=0;k<3;k++) {
++                float reflected=surface.rgb[k]/255.f;
++                irradiance[k]+=loss*falloff*reflected*reflected;
++            }
++            through-=loss;
++            if (through<0.05f) break;
++        }
++    }
++    uint8_t *light=w->out->field[0][y][z][x];
++    uint8_t *dir=w->out->field[1][y][z][x];
++    for (int k=0;k<3;k++) {
++        light[k]=quant(sqrtf(irradiance[k]/RAYS));
++        dir[k]=quant(0.5f+0.5f*moment[k]);
++    }
++    light[3]=quant(1-blocked);
++    dir[3]=255;
++}
++
++static bool solve(World *w, const LrArea *area, LrPreview preview) {
++    Ray rays[RAYS];
++    directions(rays);
++    int center[3];
++    for (int i=0;i<3;i++) {
++        float pos=(area->eye[i]-w->out->origin[i])/w->out->spacing;
++        center[i]=(int)clampf(roundf(pos),0,i==1 ? LR_HEIGHT-1 : LR_WIDTH-1);
++    }
++    for (int pass=0;pass<2;pass++) {
++        for (int y=0;y<LR_HEIGHT;y++) for (int z=0;z<LR_WIDTH;z++) {
++            if (w->cancel(w->ctx)) return false;
++            for (int x=0;x<LR_WIDTH;x++) {
++                bool near_eye=abs(x-center[0])<=12 && abs(z-center[2])<=12 && abs(y-center[1])<=6;
++                if (near_eye==(pass==0)) integrate(w,rays,x,y,z);
++            }
++        }
++        if (!pass && preview) preview(w->ctx,w->out);
++    }
++    return true;
++}
++
++// Bounded cache records. Check both the entire mounted ARC and decompressed
++// probe data. A partial write cannot replace the previous complete bake.
++typedef struct { uint32_t magic, version, key, source, length, checksum; } Header;
++
++static bool load_cache(const char *path, uint32_t key, uint32_t source, LrVolume *out) {
++    FILE *f=fopen(path,"rb");
++    if (!f) return false;
++    Header h;
++    bool ok=fread(&h,1,sizeof h,f)==sizeof h && h.magic==0x5042524c && h.version==LR_CACHE_VERSION &&
++            h.key==key && h.source==source && h.length>0 && h.length<=compressBound(sizeof *out);
++    uint8_t *buf=ok ? malloc(h.length) : NULL;
++    uLongf n=sizeof *out;
++    ok=buf && fread(buf,1,h.length,f)==h.length && fgetc(f)==EOF &&
++       uncompress((uint8_t*)out,&n,buf,h.length)==Z_OK && n==sizeof *out &&
++       crc32(0,(uint8_t*)out,n)==h.checksum && out->spacing>=128 && out->spacing<=2048 &&
++       valid(point((uint8_t*)out->origin));
++    free(buf); fclose(f);
++    return ok;
++}
++
++static bool store_cache(const char *dir, const char *path, uint32_t key, uint32_t source, LrVolume *out) {
++    uLongf n=compressBound(sizeof *out);
++    uint8_t *buf=malloc(n);
++    if (!buf || compress2(buf,&n,(uint8_t*)out,sizeof *out,1)!=Z_OK) { free(buf); return false; }
++    Header header={0x5042524c,LR_CACHE_VERSION,key,source,(uint32_t)n,(uint32_t)crc32(0,(uint8_t*)out,sizeof *out)};
++    char temp[1200];
++    snprintf(temp,sizeof temp,"%s.%lu.tmp",path,(unsigned long)getpid());
++#ifdef _WIN32
++    _mkdir(dir);
++#else
++    mkdir(dir,0755);
++#endif
++    FILE *f=fopen(temp,"wb");
++    bool ok=f && fwrite(&header,1,sizeof header,f)==sizeof header && fwrite(buf,1,n,f)==n;
++    free(buf);
++    if (f && fclose(f)) ok=false;
++    if (ok) {
++#ifdef _WIN32
++        ok=MoveFileExA(temp,path,MOVEFILE_REPLACE_EXISTING)!=0;
++#else
++        ok=rename(temp,path)==0;
++#endif
++    }
++    if (!ok && f) remove(temp);
++    return ok;
++}
++
++int lr_bake(const LrArea *a, const char *source, const char *cache, LrVolume *out,
++            LrCancel cancel, LrPreview preview, void *ctx) {
++    char check[128], name[64], path[1100];
++    if (!lr_area_path(a,check) || !source || !out || !cancel || !cache || strlen(cache)>1024) return LR_NO_MAP;
++    if (a->kind==1) snprintf(name,sizeof name,"stage\\m%02u%c\\m%02ua%02u%c\\m%02ua%02u%c",
++        a->map,a->night?'n':'d',a->map,a->area,a->night?'n':'d',a->map,a->area,a->night?'n':'d');
++    else snprintf(name,sizeof name,"stage\\v%02u\\v%02ua%02u\\v%02ua%02u",a->map,a->map,a->area,a->map,a->area);
++    snprintf(path,sizeof path,"%s/%c%02u%c-a%02u.lrp",cache,a->kind==1?'m':'v',a->map,a->night?'n':'d',a->area);
++    World w={.arc=read_arc(source),.out=out,.ctx=ctx,.cancel=cancel};
++    if (!w.arc.p) return LR_NO_MAP;
++    int result=LR_FAILED;
++    uint32_t stage=a->kind<<24 | a->night<<16 | a->map<<8 | a->area;
++    uint32_t fingerprint=(uint32_t)crc32(0,w.arc.p,(uInt)w.arc.n);
++    if (cancel(ctx)) goto done;
++    if (!a->refresh && load_cache(path,stage,fingerprint,out)) { result=LR_HIT; goto done; }
++    memset(out,0,sizeof *out);
++    w.mod=resource(&w,name,MOD);
++    if (!w.mod.p) { result=LR_NO_MAP; goto done; }
++    w.mrl=resource(&w,name,MRL);
++    if (!materials(&w) || !bounds(&w)) goto done;
++    free((void*)w.arc.p); w.arc.p=NULL;
++    w.grid=calloc(X*Y*Z,sizeof *w.grid);
++    if (!w.grid || !voxelize(&w) || !solve(&w,a,preview) || cancel(ctx)) goto done;
++    result=store_cache(cache,path,stage,fingerprint,out) ? LR_BAKED : LR_VOLATILE;
++done:
++    free(w.grid); free(w.materials);
++    free((void*)w.arc.p); free((void*)w.mod.p); free((void*)w.mrl.p);
++    return cancel(ctx) ? LR_CANCELLED : result;
++}
+diff --git a/runtime/nvn/vulkan/probe_bake.h b/runtime/nvn/vulkan/probe_bake.h
+new file mode 100644
+index 0000000..4a74c7d
+--- /dev/null
++++ b/runtime/nvn/vulkan/probe_bake.h
+@@ -0,0 +1,30 @@
++// Original GU terrain is input only. Never store geometry, textures or game state.
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++enum { LR_WIDTH = 64, LR_HEIGHT = 32, LR_CACHE_VERSION = 2 };
++typedef struct {
++    float origin[3], spacing;  // center of probe (0,0,0), in GU world units
++    // 3D UNORM texture x,z,y. Lower volume: indirect RGB, sky visibility.
++    // Upper volume: directional occlusion moment RGB, validity.
++    uint8_t field[2][LR_HEIGHT][LR_WIDTH][LR_WIDTH][4];
++} LrVolume;
++
++typedef struct {
++    unsigned kind, map, area, night;
++    float eye[3];
++    bool refresh;
++} LrArea;
++
++enum { LR_NO_MAP = -1, LR_FAILED = -2, LR_CANCELLED = -3, LR_BUSY = 1,
++       LR_NEAR = 2, LR_BAKED = 3, LR_HIT = 4, LR_VOLATILE = 5 };
++typedef bool (*LrCancel)(void *context);
++typedef void (*LrPreview)(void *context, const LrVolume *volume);
++bool lr_area_path(const LrArea *area, char path[128]);
++int lr_bake(const LrArea *area, const char *source, const char *cache, LrVolume *out,
++            LrCancel cancel, LrPreview preview, void *context);
++
++// The render thread takes ownership of a completed snapshot. No filesystem access here.
++LrVolume *lr_poll(const LrArea *area, unsigned revision, int *state);
++void lr_shutdown(void);
+diff --git a/runtime/nvn/vulkan/probe_worker.c b/runtime/nvn/vulkan/probe_worker.c
+new file mode 100644
+index 0000000..66411ec
+--- /dev/null
++++ b/runtime/nvn/vulkan/probe_worker.c
+@@ -0,0 +1,129 @@
++// One coalescing, cancellable CPU job. Only the renderer owns GPU resources.
++// No disk access, decompression, tracing or joins inside the mailbox lock.
++#include "probe_bake.h"
++#include "../../romfs.h"
++#include "../../log.h"
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++#ifdef _WIN32
++#include <windows.h>
++#include <direct.h>
++#endif
++
++static struct {
++    pthread_mutex_t mutex;
++    pthread_cond_t changed;
++    pthread_t worker;
++    atomic_uint generation;
++    unsigned revision;
++    LrArea requested;
++    LrVolume *pending;
++    int status;
++    bool started, closing;
++} jobs={.mutex=PTHREAD_MUTEX_INITIALIZER,.changed=PTHREAD_COND_INITIALIZER};
++
++static bool obsolete(void *ctx) {
++    return atomic_load_explicit(&jobs.generation,memory_order_relaxed)!=*(unsigned*)ctx;
++}
++
++static void publish(unsigned gen, int state, LrVolume *data) {
++    pthread_mutex_lock(&jobs.mutex);
++    if (!obsolete(&gen)) {
++        LrVolume *stale=jobs.pending;
++        jobs.pending=data;
++        data=stale;
++        jobs.status=state;
++    }
++    pthread_mutex_unlock(&jobs.mutex);
++    free(data);
++}
++
++static void first_pass(void *ctx,const LrVolume *v) {
++    if (obsolete(ctx)) return;
++    LrVolume *copy=malloc(sizeof *copy);
++    if (copy) {
++        memcpy(copy,v,sizeof *copy);
++        publish(*(unsigned*)ctx,LR_NEAR,copy);
++    }
++}
++
++static void *worker(void *unused) {
++    (void)unused;
++#ifdef _WIN32
++    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
++    _mkdir("cache");
++#else
++    mkdir("cache",0755);
++#endif
++    unsigned seen=0;
++    for (;;) {
++        pthread_mutex_lock(&jobs.mutex);
++        while (!jobs.closing && !obsolete(&seen)) pthread_cond_wait(&jobs.changed,&jobs.mutex);
++        if (jobs.closing) { pthread_mutex_unlock(&jobs.mutex); break; }
++        seen=atomic_load(&jobs.generation);
++        LrArea area=jobs.requested;
++        pthread_mutex_unlock(&jobs.mutex);
++        if (!area.kind) continue;
++        char relative[128];
++        if (!lr_area_path(&area,relative)) { publish(seen,LR_NO_MAP,NULL); continue; }
++        // Honor the mounted overlay hierarchy, never scan unrelated folders.
++        const char *file=romfs_host_path(relative);
++        LrVolume *out=file ? malloc(sizeof *out) : NULL;
++        int result=!file ? LR_NO_MAP : !out ? LR_FAILED :
++            lr_bake(&area,file,"cache/light-reconstruction",out,obsolete,first_pass,&seen);
++        if (result<0) { free(out); out=NULL; }
++        publish(seen,result,out);
++    }
++    return NULL;
++}
++
++LrVolume *lr_poll(const LrArea *a,unsigned revision,int *state) {
++    LrVolume *data=NULL;
++    pthread_mutex_lock(&jobs.mutex);
++    if (jobs.closing) {
++        *state=0;
++        pthread_mutex_unlock(&jobs.mutex);
++        return NULL;
++    }
++    if (!jobs.started && a->kind)
++        jobs.started=pthread_create(&jobs.worker,NULL,worker,NULL)==0;
++    bool reset=jobs.revision!=revision;
++    if (reset || jobs.requested.kind!=a->kind || jobs.requested.map!=a->map ||
++        jobs.requested.area!=a->area || jobs.requested.night!=a->night) {
++        data=jobs.pending;
++        jobs.pending=NULL;
++        jobs.requested=*a;
++        jobs.requested.refresh=reset;
++        jobs.revision=revision;
++        jobs.status=a->kind ? LR_BUSY : 0;
++        atomic_fetch_add(&jobs.generation,1);
++        pthread_cond_signal(&jobs.changed);
++        *state=jobs.status;
++        pthread_mutex_unlock(&jobs.mutex);
++        free(data);
++        return NULL;
++    }
++    *state=jobs.started ? jobs.status : (a->kind ? LR_FAILED : 0);
++    data=jobs.pending;
++    jobs.pending=NULL;
++    pthread_mutex_unlock(&jobs.mutex);
++    return data;
++}
++
++void lr_shutdown(void) {
++    pthread_mutex_lock(&jobs.mutex);
++    if (jobs.closing) { pthread_mutex_unlock(&jobs.mutex); return; }
++    jobs.closing=true;
++    bool started=jobs.started;
++    atomic_fetch_add(&jobs.generation,1);
++    pthread_cond_signal(&jobs.changed);
++    pthread_mutex_unlock(&jobs.mutex);
++    if (started && !pthread_equal(pthread_self(),jobs.worker)) pthread_join(jobs.worker,NULL);
++    free(jobs.pending);
++    jobs.pending=NULL;
++}
+diff --git a/runtime/nvn/vulkan/scene_baked.h b/runtime/nvn/vulkan/scene_baked.h
+new file mode 100644
+index 0000000..cee6257
+--- /dev/null
++++ b/runtime/nvn/vulkan/scene_baked.h
+@@ -0,0 +1,99 @@
++// CPU snapshots cross the mailbox once. All Vulkan work stays on the recording thread.
++#pragma once
++#include "probe_bake.h"
++
++static struct {
++    VkImage image;
++    VmaAllocation mem;
++    VkImageView view;
++    unsigned stage, revision;
++    uint64_t start, ready, full;
++    float grid[4], center[3];
++    int state;
++    bool upload_failed;
++} baked;
++
++static bool scene_baked_upload(const LrVolume *vol) {
++    _Static_assert(LR_HEIGHT*2 == LR_WIDTH, "two stacked 64x64x32 fields");
++    VkExtent3D size = {LR_WIDTH, LR_WIDTH, 2*LR_HEIGHT};
++    VkCommandBuffer cmd = vk_cmd();
++    if (!baked.view) {
++        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_3D,
++            .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = size, .mipLevels = 1, .arrayLayers = 1,
++            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
++            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
++        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
++        if (vmaCreateImage(g_vk.vma, &ci, &ai, &baked.image, &baked.mem, NULL) != VK_SUCCESS) return false;
++        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = baked.image,
++            .viewType = VK_IMAGE_VIEW_TYPE_3D, .format = ci.format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
++        if (vkCreateImageView(g_vk.dev, &vi, NULL, &baked.view) != VK_SUCCESS) {
++            vmaDestroyImage(g_vk.vma, baked.image, baked.mem);
++            baked.image = VK_NULL_HANDLE;
++            return false;
++        }
++        vk_image_init_layout(cmd, baked.image, VK_IMAGE_ASPECT_COLOR_BIT);
++    } else {
++        // Order against previous samples without waiting for an idle queue.
++        vk_full_barrier(cmd);
++    }
++    VkSpan src = vk_staging_copy(vol->field, sizeof vol->field, 16);
++    VkBufferImageCopy copy = {.bufferOffset = src.off,
++        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = size};
++    vkCmdCopyBufferToImage(cmd, src.buf, baked.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
++    vk_full_barrier(cmd);
++    return true;
++}
++
++static void scene_baked_update(SceneEnvironment *env, unsigned stage, const float *s) {
++    LrArea a = {0};
++    if (s[43] > 0 && s[44] > 0 && s[35] > 0 && env->stage[0] &&
++        isfinite(env->right[3]) && isfinite(env->down[3]) && isfinite(env->forward[3])) {
++        a = (LrArea){(unsigned)env->stage[0], (unsigned)env->stage[1], (unsigned)env->stage[2],
++            (unsigned)env->stage[3], {env->right[3], env->down[3], env->forward[3]}, false};
++    } else stage = 0;
++    unsigned revision = rm_scene_bake_revision();
++    uint64_t now = plat_now_ns();
++    bool changed = stage != baked.stage || revision != baked.revision;
++    if (changed) {
++        baked.stage = stage;
++        baked.revision = revision;
++        baked.ready = baked.full = 0;
++        baked.start = now;
++        baked.upload_failed = false;
++        memcpy(baked.center, a.eye, sizeof a.eye);
++    }
++    int state;
++    LrVolume *data = lr_poll(&a, revision, &state);
++    if (data) {
++        baked.upload_failed = !scene_baked_upload(data);
++        if (!baked.upload_failed) {
++            memcpy(baked.grid, data->origin, sizeof data->origin);
++            baked.grid[3] = data->spacing;
++            if (!baked.ready) baked.ready = now;
++            if (state != LR_NEAR) baked.full = now;
++        }
++        free(data);
++    }
++    if (baked.upload_failed) state = LR_FAILED;
++    if (state != baked.state || changed) {
++        const char *label = state == LR_HIT ? "hit" : state == LR_BAKED ? "baked" : state == LR_NEAR ? "near" :
++            state == LR_VOLATILE ? "volatile" : state == LR_BUSY ? "busy" : state == LR_NO_MAP ? "absent" :
++            state == 0 ? "off" : "failed";
++        float *g = baked.grid;
++        float k = baked.ready ? 1.f/g[3] : 0.f;
++        LOG("[scene-bake] %s kind=%u map=%u area=%u night=%u ms=%.2f frame=%llu view=%g step=%.0f eye=(%.1f %.1f %.1f)\n",
++            label, a.kind, a.map, a.area, a.night, (now-baked.start)/1e6, (unsigned long long)g_present_count, s[4],
++            baked.ready ? g[3] : 0.f, (a.eye[0]-g[0])*k, (a.eye[1]-g[1])*k, (a.eye[2]-g[2])*k);
++        baked.state = state;
++        rm_scene_bake_report(state);
++    }
++    if (state < LR_NEAR || !baked.ready) return;
++    memcpy(env->baked, baked.grid, sizeof baked.grid);
++    env->bake_ctrl[0] = s[44]*fminf(1.f,(now-baked.ready)/380000000.f);
++    env->bake_ctrl[1] = baked.full ? fminf(1.f,(now-baked.full)/380000000.f) : 0.f;
++    if (baked.full == baked.ready) env->bake_ctrl[1] = 1.f;
++    for (int i = 0; i < 3; ++i) {
++        float p = (baked.center[i]-baked.grid[i])/baked.grid[3];
++        env->bake_center[i] = fmaxf(0.f,fminf(i == 1 ? LR_HEIGHT-1 : LR_WIDTH-1,roundf(p)));
++    }
++}
 diff --git a/runtime/nvn/vulkan/scene_filter.h b/runtime/nvn/vulkan/scene_filter.h
-index bc6eac5..1099d28 100644
+index bc6eac5..4649e41 100644
 --- a/runtime/nvn/vulkan/scene_filter.h
 +++ b/runtime/nvn/vulkan/scene_filter.h
-@@ -191,6 +191,10 @@ static void scene_filter_copy(VkImage image, uint32_t w, uint32_t h) {
+@@ -20,7 +20,54 @@ typedef struct {
+     uint32_t w, h;
+ } SceneTarget;
+ 
++// std140 binding 5 for scene filters, set 1 binding 24 for material hooks.
++// Keep all colour choices and light transport in the Runtime Mod.
++typedef struct {
++    float right[4], down[4], forward[4]; // xyz basis, w camera's world x, y, z respectively
++    float stage[4];    // kind, map/town, area, night
++    float delta[4];    // movement in world cells, previous cache valid
++    float light[4];    // scene_35..38
++    float material[4]; // scene_39..41, material split in framebuffer pixels
++    float key[4];      // world x,y,z of main light, scene_42
++    float lens[4];     // projection scales, jitter uv
++    float baked[4], bake_ctrl[4], bake_center[4]; // volume origin/spacing, blend weights, initial subset
++} SceneEnvironment;
++_Static_assert(sizeof(SceneEnvironment) == 12 * 16, "std140 scene environment");
++
++static void scene_environment_init(SceneEnvironment *env, const CamRecord *cam, const float *s) {
++    for (int i = 0; i < 3; ++i) {
++        const float *axis = &cam->view[4*i];
++        env->right[i] = axis[0];
++        env->down[i] = -axis[1];
++        env->forward[i] = -axis[2];
++        float eye = -(axis[0]*cam->view[12] + axis[1]*cam->view[13] + axis[2]*cam->view[14]);
++        if (i == 0) env->right[3] = eye;
++        else if (i == 1) env->down[3] = eye;
++        else env->forward[3] = eye;
++    }
++    env->stage[0] = cam->scene_kind;
++    env->stage[1] = cam->scene_location % 100;
++    env->stage[2] = cam->scene_area;
++    env->stage[3] = cam->scene_location >= 100;
++    memcpy(env->light, s+35, sizeof env->light);
++    memcpy(env->material, s+39, 3*sizeof(float));
++    float a = fmodf(s[21], 360.f) * (3.14159265f / 180.f);
++    env->key[0] = 0.80f*cosf(a) + 0.49f*sinf(a);
++    env->key[1] = 0.75f + (s[16] == 1 ? 0.31f : s[16] == 2 ? -0.36f : 0.f);
++    env->key[2] = 0.80f*sinf(a) - 0.49f*cosf(a);
++    env->key[3] = s[42];
++    env->lens[0] = 1.f / cam->proj[0];
++    env->lens[1] = 1.f / cam->proj[5];
++    env->lens[2] = -0.5f*cam->gpu8;
++    env->lens[3] = 0.5f*cam->gpu9;
++}
++
+ static struct {
++    bool environment, baking;
++    VkPipeline probe;
++    SceneTarget cache[2];
++    unsigned front;
++    VkDescriptorBufferInfo context;
+     bool failed;
+     VkDescriptorSetLayout ds;
+     VkPipelineLayout layout;
+@@ -31,11 +78,14 @@ static struct {
+     bool read_color;
+ } sf;
+ 
++#include "scene_baked.h"
+ #include "scene_ray_query.h"
+ 
+ static VkPipeline scene_filter_pipeline(VkRenderPass rp, const char *src, bool composite, bool rt) {
+     const RmSceneFilter *rule = rm_scene_filter();
+     bool post = src == rule->post;
++    bool probe = src == rule->probes;
++    bool env = sf.environment && !post && src != rule->normal;
+     bool read_color = composite && !post && sf.read_color;
+     static const char version[] = "#version 450\n";
+     static const char query[] =
+@@ -52,25 +102,35 @@ static VkPipeline scene_filter_pipeline(VkRenderPass rp, const char *src, bool c
+         "layout(location=0) out vec4 result;\n"
+         "#line 1 1\n";
+     static const char suffix[] = "\nvoid main() { result = relink_filter(ivec2(gl_FragCoord.xy)); }\n";
+-    size_t n = sizeof version + sizeof query + sizeof original + sizeof normal + sizeof prefix + strlen(src) + sizeof suffix;
++    static const char weather[] =
++        "#define RELINK_ENVIRONMENT 1\n"
++        "layout(set=0,binding=4) uniform sampler2D sceneProbes;\n"
++        "layout(std140,set=0,binding=5) uniform Environment { vec4 right,down,forward,stage,delta,light,material,key,lens,baked,bakeCtrl,bakeCenter; } env;\n";
++    static const char volume[] =
++        "#define RELINK_BAKED_PROBES 1\n"
++        "layout(set=0,binding=6) uniform sampler3D sceneBaked;\n";
++    size_t n = sizeof volume + sizeof weather + (env ? strlen(rule->environment) : 0) + 32 + sizeof version + sizeof query + sizeof original + sizeof normal + sizeof prefix + strlen(src) + sizeof suffix;
+     char *glsl = malloc(n);
+     if (!glsl) return VK_NULL_HANDLE;
+-    snprintf(glsl, n, "%s%s%s%s%s%s", rt ? "#version 460\n" : version, rt ? query : read_color ? original : "",
+-             sf.normal ? normal : "", prefix, src, suffix);
++    snprintf(glsl, n, "%s%s%s%s%s%s%s%s%s%s", rt ? "#version 460\n" : version, rt ? query : read_color ? original : "",
++             sf.normal && !probe ? normal : "", prefix, env ? weather : "", env && sf.baking ? volume : "", env ? rule->environment : "",
++             "\n#line 1 2\n", src, suffix);
+     size_t words;
+-    const char *name = post ? "scene.post" : composite ? "scene.mix" : src == rule->normal ? "scene.normal" : "scene.half";
++    const char *name = probe ? "scene.probes" : post ? "scene.post" : composite ? "scene.mix" : src == rule->normal ? "scene.normal" : "scene.half";
+     uint32_t *spv = vk_glsl_to_spirv(glsl, STAGE_FRAGMENT, name, &words);
+     free(glsl);
+     if (!spv) return VK_NULL_HANDLE;
+-    VkBindingInfo b[5];
+-    int count = vk_reflect(spv, words, b, 5);
+-    if (count < 0 || count > 4) { free(spv); return VK_NULL_HANDLE; }
++    VkBindingInfo b[8];
++    int count = vk_reflect(spv, words, b, 8);
++    if (count < 0 || count > 7) { free(spv); return VK_NULL_HANDLE; }
+     unsigned used = 0;
+     for (int i = 0; i < count; ++i) {
+         bool accel = rt && b[i].binding == 2 && b[i].type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
++        bool extra = env && (((b[i].binding == 4 || (sf.baking && b[i].binding == 6)) && b[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ||
++                             (b[i].binding == 5 && b[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
+         bool sampler = (b[i].binding <= (read_color ? 2u : 1u) ||
+-                        (sf.normal && b[i].binding == 3)) && b[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+-        if (b[i].set || (!accel && !sampler) ||
++                        (sf.normal && !probe && b[i].binding == 3)) && b[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++        if (b[i].set || (!extra && !accel && !sampler) ||
+             (used & (1u << b[i].binding))) {
+             free(spv);
+             return VK_NULL_HANDLE;
+@@ -93,14 +153,19 @@ static bool scene_filter_init(const RmSceneFilter *rule) {
+     vkGetPhysicalDeviceFormatProperties(g_vk.phys, half_format, &props);
+     VkFormatFeatureFlags features = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+     if ((props.optimalTilingFeatures & features) != features) return false;
++    sf.environment = rule->environment != NULL;
++    sf.baking = sf.environment && strstr(rule->environment, "RELINK_BAKED_PROBES");
+     sf.read_color = strstr(rule->mix, "sceneColor") != NULL;
+     VkDescriptorSetLayoutBinding bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+-        {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
++        {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
++        {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
++        {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
++        {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
+     VkDescriptorSetLayoutCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+-        .bindingCount = rule->normal ? 4 : (sf.read_color ? 3 : 2), .pBindings = bindings};
++        .bindingCount = sf.baking ? 7 : sf.environment ? 6 : rule->normal ? 4 : (sf.read_color ? 3 : 2), .pBindings = bindings};
+     if (vkCreateDescriptorSetLayout(g_vk.dev, &di, NULL, &sf.ds) != VK_SUCCESS) return false;
+     VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(SceneConstants)};
+     VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+@@ -111,6 +176,11 @@ static bool scene_filter_init(const RmSceneFilter *rule) {
+         sf.normal = scene_filter_pipeline(sf.half_rp, rule->normal, false, false);
+         if (!sf.normal) return false;
+     }
++    if (sf.environment && rule->probes &&
++        (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
++        sf.probe = scene_filter_pipeline(sf.half_rp, rule->probes, false, false);
++        if (!sf.probe) LOG("[shader-mod] scene probes unavailable, using direct environment only\n");
++    }
+     sf.half = scene_filter_pipeline(sf.half_rp, rule->half, false, false);
+     return sf.half != VK_NULL_HANDLE;
+ }
+@@ -147,7 +217,7 @@ static void scene_filter_pass(VkRenderPass rp, VkPipeline pipe, VkImageView in,
+     VkDescriptorSet set = vk_alloc_set(rt ? srq.ds : sf.ds);
+     VkDescriptorImageInfo images[] = {{vk_default_sampler(in == sf.snapshot.view), in, VK_IMAGE_LAYOUT_GENERAL},
+                                       {vk_default_sampler(false), depth, VK_IMAGE_LAYOUT_GENERAL}};
+-    VkWriteDescriptorSet wr[4];
++    VkWriteDescriptorSet wr[7];
+     unsigned count = 2;
+     for (unsigned i = 0; i < 2; i++)
+         wr[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = i,
+@@ -163,9 +233,28 @@ static void scene_filter_pass(VkRenderPass rp, VkPipeline pipe, VkImageView in,
+         .dstSet = set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &snapshot};
+     VkDescriptorImageInfo normal = {vk_default_sampler(false), sf.normals.view, VK_IMAGE_LAYOUT_GENERAL};
+-    if (sf.normal && pipe != sf.normal) wr[count++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++    if (sf.normal && pipe != sf.normal && pipe != sf.probe) wr[count++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set, .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &normal};
++    VkDescriptorImageInfo cache = {0}, volume = {0};
++    if (sf.environment && pipe != sf.normal) {
++        bool ready = sf.probe && sf.cache[1].view;
++        cache = (VkDescriptorImageInfo){vk_default_sampler(ready),
++            ready ? sf.cache[sf.front].view : in, VK_IMAGE_LAYOUT_GENERAL};
++        wr[count++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .dstSet = set, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++            .pImageInfo = &cache};
++        wr[count++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++            .dstSet = set, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
++            .pBufferInfo = &sf.context};
++        if (sf.baking) {
++            volume = (VkDescriptorImageInfo){vk_default_sampler(true),
++                baked.view ? baked.view : vk_dummy_view(TEXTYPE_3D), VK_IMAGE_LAYOUT_GENERAL};
++            wr[count++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
++                .dstSet = set, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++                .pImageInfo = &volume};
++        }
++    }
+     vkUpdateDescriptorSets(g_vk.dev, count, wr, 0, NULL);
+     VkRect2D scissor = {{0,0}, {w,h}};
+     VkViewport vp = {0,0,(float)w,(float)h,0,1};
+@@ -191,6 +280,61 @@ static void scene_filter_copy(VkImage image, uint32_t w, uint32_t h) {
      vk_full_barrier(cb);
  }
  
@@ -332,10 +1498,82 @@ index bc6eac5..1099d28 100644
 +#include "scene_nr.h"
 +#endif
 +
++// Two compact RGBA16F atlases. The shader reprojects texels by integral
++// world-cell offsets, so changes in view direction never scroll the cache.
++static void scene_environment_update(const SceneConstants *args, const CamRecord *cam, const float *s,
++                                     VkImageView color, VkImageView depth) {
++    static float previous[3];
++    static unsigned last_stage = UINT32_MAX;
++    static uint64_t last_update = UINT64_MAX;
++    SceneEnvironment env = {0};
++    scene_environment_init(&env, cam, s);
++    unsigned stage = cam->scene_kind << 16 | cam->scene_location << 8 | cam->scene_area;
++    bool changed = stage != last_stage;
++    bool use_cache = (env.key[3] > 0 && s[4] != 1) || (s[0] > 0 && s[4] != 7);
++    bool run = sf.probe && use_cache && env.light[0] > 0 && env.light[3] > 0 && cam->scene_kind &&
++               (s[4] == 0 || s[4] == 1 || s[4] == 3 || s[4] == 7);
++    if (run && !sf.cache[1].view) {
++        for (unsigned i = 0; i < 2; ++i)
++            if (!scene_filter_target_size(&sf.cache[i], half_format, 512, 192, false)) {
++                LOG("[shader-mod] scene probe allocation failed, using direct environment only\n");
++                vkDestroyPipeline(g_vk.dev, sf.probe, NULL);
++                sf.probe = VK_NULL_HANDLE;
++                run = false;
++                break;
++            }
++    }
++    float eye[] = {env.right[3], env.down[3], env.forward[3]};
++    env.delta[3] = run && !changed && last_update != UINT64_MAX && g_present_count == last_update + 1;
++    for (unsigned i = 0; i < 3; ++i) {
++        float cell = floorf(eye[i] / 128.f);
++        env.delta[i] = cell - previous[i];
++        if (!isfinite(cell) || fabsf(env.delta[i]) >= 20) env.delta[3] = 0;
++        if (!isfinite(cell)) run = false;
++        previous[i] = cell;
++    }
++    if (!run) env.light[3] = 0.f;
++    if (sf.baking) scene_baked_update(&env, stage, s);
++    VkSpan data = vk_transient_copy(&env, sizeof env, 256);
++    sf.context = (VkDescriptorBufferInfo){data.buf, data.off, sizeof env};
++    if (run) {
++        SceneTarget *out = &sf.cache[sf.front ^ 1];
++        // vk_render_pass orders previous attachment writes and fragment
++        // samples in both external dependencies. No transfer or compute here.
++        scene_filter_pass(sf.half_rp, sf.probe, color, depth, out->view, out->w, out->h, args);
++        sf.front ^= 1;
++    }
++    if (changed || (run && last_update == UINT64_MAX))
++        LOG("[shader-mod] environment kind=%u map=%u area=%u night=%u probes=%d mode=%g\n",
++            cam->scene_kind, cam->scene_location%100, cam->scene_area, cam->scene_location>=100, run, s[35]);
++    last_update = run ? g_present_count : UINT64_MAX;
++    last_stage = stage;
++}
++
  static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, VkImageView depth, uint32_t w, uint32_t h) {
      static uint64_t last = UINT64_MAX;
      const RmSceneFilter *rule = rm_scene_filter();
-@@ -279,10 +283,20 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
+@@ -221,6 +365,12 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
+     args.sun[3] = settings[25] > 0.5f ? 2.0f : settings[22];
+     // Preflight all pipelines and targets before touching scene colour.
+     if (!sf.half && !scene_filter_init(rule)) goto failed;
++    // Lua choices allow eight entries. Keep the two optional volume views
++    // separate from the existing eight scene modes, and skip unused stages.
++    if (sf.baking && settings[43] > 0 && settings[44] > 0 && settings[35] > 0 && settings[45] > 0) {
++        args.values[4] = settings[4] = settings[45] == 1 ? 8 : 9;
++        args.values[7] = settings[26] = 0;
++    }
+     VkRenderPass rp = vk_render_pass(&fmt, 1, VK_FORMAT_UNDEFINED, 1);
+     unsigned i = 0;
+     while (i < 4 && sf.mix_rp[i] && sf.mix_rp[i] != rp) i++;
+@@ -266,6 +416,7 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
+         srq.active = rt;
+         LOG("[shader-mod] scene ray query %s\n", rt ? "active (depth mesh BLAS + TLAS)" : "off");
+     }
++    if (sf.environment) scene_environment_update(&args, &cam, settings, color, depth);
+     // Keep the original texels for full-res material detail, including on the split comparison.
+     SceneTarget *half = &sf.irradiance;
+     // Reuse phase-local slots to stay within the portable 128-byte push limit.
+@@ -279,10 +430,20 @@ static bool scene_filter_draw(VkFormat fmt, VkImage image, VkImageView color, Vk
      if (sf.read_color) scene_filter_copy(image, w, h);
      if (sf.normal) args.values[8] = settings[24];
      scene_filter_pass(rp, sf.mix[i], half->view, depth, color, w, h, &args);
@@ -674,6 +1912,25 @@ index 0000000..dcb4778
 +    LOG("[scene-nr] unavailable; keeping original lighting\n");
 +    return false;
 +}
+diff --git a/runtime/nvn/vulkan/scene_ray_query.h b/runtime/nvn/vulkan/scene_ray_query.h
+index 6082bd3..2632660 100644
+--- a/runtime/nvn/vulkan/scene_ray_query.h
++++ b/runtime/nvn/vulkan/scene_ray_query.h
+@@ -104,9 +104,12 @@ static bool scene_query_layout(bool mesh) {
+         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stage, NULL},
+         {1, mesh ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stage, NULL},
+         {2, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, stage, NULL},
+-        {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stage, NULL}};
++        {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
++        {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
++        {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
++        {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
+     VkDescriptorSetLayoutCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+-        .bindingCount = mesh ? 2 : (sf.normal ? 4 : 3), .pBindings = bindings};
++        .bindingCount = mesh ? 2 : (sf.baking ? 7 : sf.environment ? 6 : sf.normal ? 4 : 3), .pBindings = bindings};
+     VkDescriptorSetLayout *ds = mesh ? &srq.mesh_ds : &srq.ds;
+     if (vkCreateDescriptorSetLayout(g_vk.dev, &di, NULL, ds) != VK_SUCCESS) return false;
+     VkPushConstantRange pc = {stage, 0, mesh ? 4 * sizeof(float) : sizeof(SceneConstants)};
 diff --git a/runtime/nvn/vulkan/vk.h b/runtime/nvn/vulkan/vk.h
 index af80a0f..194c9ff 100644
 --- a/runtime/nvn/vulkan/vk.h
@@ -695,22 +1952,28 @@ index af80a0f..194c9ff 100644
  
  // ---- step markers: which step the GPU was in when the device was lost (gpusteps.c; on in compatibility mode)
 diff --git a/runtime/runtime_mod.c b/runtime/runtime_mod.c
-index 563a2e5..b7b2972 100644
+index 563a2e5..b11164b 100644
 --- a/runtime/runtime_mod.c
 +++ b/runtime/runtime_mod.c
-@@ -9489,7 +9489,10 @@ static RmMod *filter_owner;
+@@ -9489,7 +9489,16 @@ static RmMod *filter_owner;
  static RmSetting *scene_switch, *scene_param[RM_SCENE_PARAMS];
  static pthread_mutex_t scene_config_lock = PTHREAD_MUTEX_INITIALIZER;
  static float scene_values[RM_SCENE_PARAMS];
 -static int filter_enabled;
 +static atomic_bool filter_enabled;
++static atomic_uint scene_bake_revision;
++static atomic_int scene_bake_state;
++unsigned rm_scene_bake_revision(void) { return atomic_load(&scene_bake_revision); }
++void rm_scene_bake_refresh(void) { atomic_fetch_add(&scene_bake_revision,1); }
++int rm_scene_bake_status(void) { return atomic_load(&scene_bake_state); }
++void rm_scene_bake_report(int status) { atomic_store(&scene_bake_state,status); }
 +static atomic_int nr_status;
 +int rm_scene_nr_status(void) { return atomic_load(&nr_status); }
 +void rm_scene_nr_report(int status) { atomic_store(&nr_status, status); }
  
  static void publish_scene_options(void) {
      int on = !mod_skip(filter_owner) && (!scene_switch || scene_switch->bval);
-@@ -9504,8 +9507,8 @@ static void publish_scene_options(void) {
+@@ -9504,8 +9513,8 @@ static void publish_scene_options(void) {
          if (!__builtin_isfinite(values[i])) values[i] = 0;
      }
      pthread_mutex_lock(&scene_config_lock);
@@ -720,7 +1983,7 @@ index 563a2e5..b7b2972 100644
      pthread_mutex_unlock(&scene_config_lock);
  }
  
-@@ -9527,9 +9530,13 @@ void rm_render_watch_scene(const char *id) {
+@@ -9527,9 +9536,13 @@ void rm_render_watch_scene(const char *id) {
      publish_scene_options();
  }
  
@@ -736,7 +1999,7 @@ index 563a2e5..b7b2972 100644
      pthread_mutex_unlock(&scene_config_lock);
      return on;
 diff --git a/runtime/runtime_mod_lua.c b/runtime/runtime_mod_lua.c
-index 6be0b0d..2288a21 100644
+index 6be0b0d..440ad1c 100644
 --- a/runtime/runtime_mod_lua.c
 +++ b/runtime/runtime_mod_lua.c
 @@ -16,6 +16,7 @@
@@ -747,26 +2010,32 @@ index 6be0b0d..2288a21 100644
  
  #ifdef RM_USE_LUAJIT
  #include <luajit.h>
-@@ -304,6 +305,7 @@ static int l_setting(lua_State *L, int kind) {
+@@ -304,6 +305,10 @@ static int l_setting(lua_State *L, int kind) {
      lua_pushinteger(L, slot + 1);
      return 1;
  }
++static int l_scene_environment_version(lua_State *L) { lua_pushinteger(L, 2); return 1; }
++static int l_scene_bake_status(lua_State *L) { lua_pushinteger(L,rm_scene_bake_status()); return 1; }
++static int l_scene_bake_refresh(lua_State *L) { (void)L; rm_scene_bake_refresh(); return 0; }
 +static int l_scene_nr_status(lua_State *L) { lua_pushinteger(L, rm_scene_nr_status()); return 1; }
  static int l_reset_settings(lua_State *L) { rm_host_reset_settings(lua_mod(L)); return 0; }
  static int l_setting_bool(lua_State *L) { return l_setting(L, RM_SET_BOOL); }
  static int l_setting_int(lua_State *L) { return l_setting(L, RM_SET_INT); }
-@@ -3072,6 +3074,9 @@ static void open_libs(lua_State *L, const char *mod_dir) {
+@@ -3072,6 +3077,12 @@ static void open_libs(lua_State *L, const char *mod_dir) {
          {"config_get_text", l_config_get_text},
          {"config_get_float", l_config_get_float},
          {"reset_settings", l_reset_settings},
 +#ifdef MHGU_SCENE_NR_033
++        {"scene_bake_status", l_scene_bake_status},
++        {"scene_bake_refresh", l_scene_bake_refresh},
++        {"scene_environment_version", l_scene_environment_version},
 +        {"scene_nr_status", l_scene_nr_status},
 +#endif
          {"setting_bool", l_setting_bool},
          {"setting_int", l_setting_int},
          {"setting_choice", l_setting_choice},
 diff --git a/runtime/runtime_render_hooks.h b/runtime/runtime_render_hooks.h
-index afb6be1..adc6ae6 100644
+index afb6be1..c7cc407 100644
 --- a/runtime/runtime_render_hooks.h
 +++ b/runtime/runtime_render_hooks.h
 @@ -1,6 +1,7 @@
@@ -777,12 +2046,16 @@ index afb6be1..adc6ae6 100644
  #include <stdint.h>
  
  #ifdef __cplusplus
-@@ -14,8 +15,11 @@ void rm_render_nvn_args_bridge(void *cpu, const char *sig, void *out);
+@@ -14,8 +15,15 @@ void rm_render_nvn_args_bridge(void *cpu, const char *sig, void *out);
  
  // Game thread selects the owner after load. Renderer reads a value snapshot.
  void rm_render_watch_scene(const char *id);
 -#define RM_SCENE_PARAMS 30
-+#define RM_SCENE_PARAMS 35
++#define RM_SCENE_PARAMS 46
++unsigned rm_scene_bake_revision(void);
++void rm_scene_bake_refresh(void);
++int rm_scene_bake_status(void);
++void rm_scene_bake_report(int status);
 +int rm_scene_nr_status(void);
 +void rm_scene_nr_report(int status);
  int rm_render_scene_options(float out[RM_SCENE_PARAMS]);
@@ -790,6 +2063,20 @@ index afb6be1..adc6ae6 100644
  
  // HLE route access bound from runtime/main.c (dispatch.c is not linked in headless runtime-mod tests, so no direct
  // references to hle_* live in runtime_mod.c). Wrappers use an opaque CPU pointer; HostFn's Cpu* ABI is identical.
+diff --git a/tests/mod-shaders/first/shaders/0011223344556679.frag.env.glsl b/tests/mod-shaders/first/shaders/0011223344556679.frag.env.glsl
+new file mode 100644
+index 0000000..2b5ba4c
+--- /dev/null
++++ b/tests/mod-shaders/first/shaders/0011223344556679.frag.env.glsl
+@@ -0,0 +1 @@
++void relink_shader() { c0.rgb *= 0.9; }
+diff --git a/tests/mod-shaders/first/shaders/scene.environment.glsl b/tests/mod-shaders/first/shaders/scene.environment.glsl
+new file mode 100644
+index 0000000..c0bfc2b
+--- /dev/null
++++ b/tests/mod-shaders/first/shaders/scene.environment.glsl
+@@ -0,0 +1 @@
++float envTest() { return env.light.x; }
 diff --git a/tests/mod-shaders/first/shaders/scene.half.glsl b/tests/mod-shaders/first/shaders/scene.half.glsl
 index 68d0e27..cca6c2d 100644
 --- a/tests/mod-shaders/first/shaders/scene.half.glsl
@@ -797,28 +2084,161 @@ index 68d0e27..cca6c2d 100644
 @@ -1 +1,2 @@
 +#define RELINK_FILTER_OPAQUE 1
  vec4 relink_filter(ivec2 p) { return texelFetch(inputImage, p*2, 0); }
+diff --git a/tests/mod-shaders/first/shaders/scene.probes.glsl b/tests/mod-shaders/first/shaders/scene.probes.glsl
+new file mode 100644
+index 0000000..af2b5e2
+--- /dev/null
++++ b/tests/mod-shaders/first/shaders/scene.probes.glsl
+@@ -0,0 +1 @@
++vec4 relink_filter(ivec2 p) { return vec4(envTest()); }
 diff --git a/tests/test_mod_shaders.c b/tests/test_mod_shaders.c
-index d7b91d6..2e5486b 100644
+index d7b91d6..cb4e0f8 100644
 --- a/tests/test_mod_shaders.c
 +++ b/tests/test_mod_shaders.c
-@@ -19,6 +19,7 @@ int main(int argc, char **argv) {
+@@ -19,6 +19,12 @@ int main(int argc, char **argv) {
      assert(rm_scene_filter() && !strcmp(rm_scene_filter()->owner, "first"));
      assert(strstr(rm_scene_filter()->half, "inputImage"));
      assert(rm_scene_filter()->normal && strstr(rm_scene_filter()->normal, "sceneDepth"));
 +    assert(rm_scene_filter()->opaque);
++    assert(rm_scene_filter()->environment && strstr(rm_scene_filter()->environment,"env.light"));
++    assert(rm_scene_filter()->probes && strstr(rm_scene_filter()->probes,"envTest"));
++    const RmShader *material = rm_shader_find(STAGE_FRAGMENT, id + 2);
++    assert(material && material->environment && material->after);
++    assert(!rm_shader_find(STAGE_VERTEX, id + 2));
      assert(rm_scene_filter()->post && strstr(rm_scene_filter()->post, "scene.p"));
      assert(rm_shader_enabled());
      const RmShader *edit = rm_shader_find(STAGE_FRAGMENT, id);
+diff --git a/tests/test_probe_bake.c b/tests/test_probe_bake.c
+new file mode 100644
+index 0000000..a351d5d
+--- /dev/null
++++ b/tests/test_probe_bake.c
+@@ -0,0 +1,34 @@
++// Standalone, optional cache prewarming and coverage check. No Vulkan or game process.
++#include "probe_bake.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++static bool active(void *ctx) { (void)ctx; return false; }
++static void preview(void *ctx,const LrVolume *v) {
++    (void)v;
++    *(clock_t*)ctx=clock();
++}
++int main(int argc,char **argv) {
++    if (argc!=7) { fprintf(stderr,"usage: bake ROMFS CACHE KIND MAP AREA NIGHT\n"); return 2; }
++    LrArea a={(unsigned)atoi(argv[3]),(unsigned)atoi(argv[4]),(unsigned)atoi(argv[5]),(unsigned)atoi(argv[6])};
++    char rel[128],src[4096];
++    if (!lr_area_path(&a,rel)) return 2;
++    snprintf(src,sizeof src,"%s/%s",argv[1],rel);
++    LrVolume *v=malloc(sizeof *v);
++    clock_t start=clock(), near=start;
++    int result=lr_bake(&a,src,argv[2],v,active,preview,&near);
++    if (result<LR_BAKED) { fprintf(stderr,"unavailable %s %d\n",rel,result); free(v); return 1; }
++    unsigned blocked=0,colored=0;
++    for (int y=0;y<LR_HEIGHT;y++) for (int z=0;z<LR_WIDTH;z++) for (int x=0;x<LR_WIDTH;x++) {
++        uint8_t *p=v->field[0][y][z][x];
++        if (p[3]<242) blocked++;
++        if (p[0]+p[1]+p[2]>15) colored++;
++        if (v->field[1][y][z][x][3]!=255) return 3;
++    }
++    printf("%s %d %.0f %.0f %.0f %.0f %.0f %.0f %u %u\n",rel,result,
++        1000.*(near-start)/CLOCKS_PER_SEC,1000.*(clock()-start)/CLOCKS_PER_SEC,
++        v->origin[0],v->origin[1],v->origin[2],v->spacing,blocked,colored);
++    free(v);
++    return colored ? 0 : 4;
++}
+diff --git a/tests/test_probe_worker.c b/tests/test_probe_worker.c
+new file mode 100644
+index 0000000..953f751
+--- /dev/null
++++ b/tests/test_probe_worker.c
+@@ -0,0 +1,68 @@
++// Integration test with an extracted game. Run from a disposable directory.
++#include "probe_bake.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++static const char *base;
++const char *romfs_host_path(const char *path) {
++    static _Thread_local char buf[4096];
++    snprintf(buf,sizeof buf,"%s/%s",base,path);
++    return buf;
++}
++
++static LrVolume *await_volume(LrArea area,unsigned revision,int target) {
++    for (int i=0;i<10000;i++) {
++        int state;
++        LrVolume *out=lr_poll(&area,revision,&state);
++        assert(state>0);
++        if (out && state==target) return out;
++        assert(state==LR_BUSY || state==LR_NEAR);
++        free(out);
++        usleep(1000);
++    }
++    assert(0 && "worker timeout");
++    return NULL;
++}
++
++int main(int argc,char **argv) {
++    if (argc!=2) { fprintf(stderr,"usage: test-worker ROMFS\n"); return 2; }
++    base=argv[1];
++    LrArea forest={1,1,2,0,{0,200,0}}, other={1,1,6,1}, off={0};
++    int state;
++    LrVolume *near=await_volume(forest,1,LR_NEAR);
++    LrVolume *first=await_volume(forest,1,LR_BAKED);
++    unsigned count=0;
++    for (int y=0;y<LR_HEIGHT;y++) for (int z=0;z<LR_WIDTH;z++) for (int x=0;x<LR_WIDTH;x++) {
++        if (!near->field[1][y][z][x][3]) continue;
++        for (int k=0;k<2;k++)
++            assert(!memcmp(near->field[k][y][z][x],first->field[k][y][z][x],4));
++        count++;
++    }
++    assert(count>1000 && count<=25*13*25);
++    free(near);
++    // Switch areas after the preview. Its final snapshot must never reach the new scene.
++    free(await_volume(other,2,LR_NEAR));
++    LrVolume *hit=await_volume(forest,2,LR_HIT);
++    assert(!memcmp(hit,first,sizeof *hit));
++    free(hit);
++    for (int i=0;i<300;i++) {
++        const LrArea *a=i%2 ? &forest : &other;
++        assert(!lr_poll(a,3,&state) && state==LR_BUSY);
++        assert(!lr_poll(&off,3,&state) && state==0);
++    }
++    // Refresh from a different camera position. Only the preview may depend on the eye.
++    forest.eye[0]=1300;
++    forest.eye[2]=-800;
++    LrVolume *again=await_volume(forest,4,LR_BAKED);
++    assert(!memcmp(again,first,sizeof *again));
++    free(again);
++    free(first);
++    free(await_volume(other,5,LR_NEAR));
++    lr_shutdown();
++    assert(!lr_poll(&forest,6,&state) && state==0);
++    puts("OK: near/full, cancel, cache hit, 300 request pairs, refresh, shutdown");
++    return 0;
++}
 diff --git a/tests/test_runtime_mod.c b/tests/test_runtime_mod.c
-index ea78af5..72e4e41 100644
+index ea78af5..2146be9 100644
 --- a/tests/test_runtime_mod.c
 +++ b/tests/test_runtime_mod.c
-@@ -1849,15 +1849,21 @@ static void test_scene_filter_settings(void) {
+@@ -1849,15 +1849,36 @@ static void test_scene_filter_settings(void) {
          "rm.setting_float{id='scene_27',default=600,min=50,max=10000,step=10}\n"
          "rm.setting_float{id='scene_28',default=1,min=0,max=2,step=0.05}\n"
          "rm.setting_float{id='scene_29',default=0.25,min=0.05,max=0.8,step=0.025}\n"
 +        "rm.setting_choice{id='scene_30',choices={'off','on','split'},default='off'}\n"
 +        "rm.setting_float{id='scene_34',default=0.5,min=0,max=1,step=0.05}\n"
++        "assert(rm.scene_environment_version()==2)\n"
++        "assert(rm.scene_bake_status()==0) rm.scene_bake_refresh()\n"
++        "rm.setting_bool{id='scene_43',default=true}\n"
++        "rm.setting_choice{id='scene_45',choices={'normal','sky','bounce'},default='bounce'}\n"
++        "rm.setting_float{id='scene_44',default=0.75,min=0,max=1,step=0.05}\n"
++        "rm.setting_choice{id='scene_35',choices={'off','auto','day','night'},default='auto'}\n"
++        "rm.setting_float{id='scene_42',default=0.5,min=0,max=1,step=0.05}\n"
          "rm.setting_action{id='restore',fn=function() rm.reset_settings() end}\n");
      start(ids, 2);
      float p[RM_SCENE_PARAMS];
@@ -831,16 +2251,25 @@ index ea78af5..72e4e41 100644
      CHECK(p[20] == 0.75f && p[21] == -45.f);
      CHECK(p[26] == 0 && p[27] == 600 && p[28] == 1 && p[29] == 0.25f);
 +    CHECK(p[30] == 0 && p[31] == 0 && p[34] == 0.5f);
++    CHECK(p[45] == 2);
++    CHECK(p[43] == 1 && p[44] == 0.75f && rm_scene_bake_revision() > 0);
++    rm_scene_bake_report(4);
++    CHECK(rm_scene_bake_status()==4);
++    rm_scene_bake_report(0);
++    CHECK(p[35] == 1 && p[36] == 0 && p[42] == 0.5f);
++    rm_ui_set_choice("rm.filter-controls.scene_35", 3);
++    rm_ui_set_float("rm.filter-controls.scene_42", 0.75);
 +    rm_ui_set_choice("rm.filter-controls.scene_30", 2);
 +    rm_ui_set_float("rm.filter-controls.scene_34", 0.75);
      rm_ui_set_float("rm.filter-controls.scene_23", 0.5);
      rm_ui_set_float("rm.filter-controls.scene_24", 1.5);
      rm_ui_adjust("rm.filter-controls.scene_25", 1);
-@@ -1874,10 +1880,20 @@ static void test_scene_filter_settings(void) {
+@@ -1874,10 +1895,21 @@ static void test_scene_filter_settings(void) {
      runtime_mods_frame(.016f);
      CHECK(rm_render_scene_options(p) && p[0] == 2.5f && p[7] == 0 && p[15] == 0 && p[21] == 35.f && p[22] == 1);
      CHECK(p[23] == 0.5f && p[24] == 1.5f && p[25] == 1);
 +    CHECK(p[30] == 2 && p[34] == 0.75f);
++    CHECK(p[35] == 3 && p[42] == 0.75f);
 +    rm_scene_nr_report(-1);
 +    CHECK(rm_scene_nr_status() == -1);
 +    rm_scene_nr_report(0);
@@ -858,7 +2287,7 @@ index ea78af5..72e4e41 100644
      CHECK(rm_ui_save() == 0 && !rm_ui_dirty());
      rm_ui_activate("rm.filter-controls.restore");
      CHECK(rm_ui_dirty());
-@@ -4387,13 +4403,23 @@ static void test_native_scene(void) {
+@@ -4387,13 +4419,23 @@ static void test_native_scene(void) {
      CHECK(!scene_filter_ready(world, false, false));  // mask target using the same depth
      CHECK(!scene_filter_ready(world, true, true));    // attachment feedback
      CHECK(scene_filter_ready(world, false, true));    // Hub without translucent draws

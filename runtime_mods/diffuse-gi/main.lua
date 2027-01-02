@@ -79,11 +79,62 @@ rm.setting_action { id='nr_status', label='检查神经渲染状态', help='查�
         end
         rm.notify('光线重构', message)
     end }
+if type(rm.scene_environment_version) == 'function' and rm.scene_environment_version() >= 1 then
+    rm.setting_choice { id='scene_35', label='场景光照', default='跟随地图',
+        choices={'关闭','跟随地图','日光','月光'},
+        help='按任务地图、区域和昼夜调整补光、光束与雾。日光、月光只改变附加光照，关闭回到旧版光照。' }
+    slider(36,'天光与林下补光',1.0,0,1.5,0.05,'调整冷暖色差和背光面的天空补光。')
+    slider(37,'林间光束',0.275,0,1,0.025,'根据画面中可见的明亮开口计算，普通显卡可用。与 RTX 体积光叠加时自动减弱。')
+    slider(38,'空间光照探针',0.85,0,1,0.05,'缓存附近表面的颜色与遮挡，补充间接光和远处遮挡。设为 0 停止更新。')
+    slider(42,'天空与主光遮挡',0.80,0,1,0.05,'按空间探针估计遮挡，保留脚底接触阴影和原有 AO。')
+    slider(39,'材质粗糙度变化',0.75,0,1,0.05,'按纹理、朝向、色彩和环境估算干湿表面的高光范围。')
+    slider(40,'植被透光',0.80,0,1.5,0.05,'只用于已识别的原版高草和叶片绘制。')
+    slider(41,'浅水反光与折射',0.70,0,1.5,0.05,'使用古代林 2 区原有浅水贴图和环境反射，不改变透明层顺序。')
+else
+    rm.log('warn', '场景光照需要 Scene FX 9 宿主，保留兼容光照。')
+end
+local views = {'合成','仅间接光','仅遮蔽','左原图 · 右合成','表面法线','仅反射','光追命中','阴影分布'}
+if type(rm.scene_bake_status) == 'function' and type(rm.scene_bake_refresh) == 'function' then
+    rm.setting_bool { id='scene_43', label='异步烘焙地图探针', default=true,
+        help='进入区域时在后台计算或加载地图光照，先更新镜头附近。关闭后仅使用实时探针。' }
+    slider(44,'烘焙光照强度',0.85,0,1,0.05,'控制静态天空遮挡和反弹光。设为 0 暂停地图烘焙，保留磁盘缓存。')
+    local function enabled()
+        return rm.config_get_bool('scene_enabled') and rm.config_get_bool('scene_43')
+            and rm.config_get_float('scene_44') > 0 and rm.config_get_choice('scene_35') ~= '关闭'
+    end
+    rm.setting_action { id='bake_status', label='查看烘焙状态',help='查看当前区域的计算与缓存状态。在下方的探针显示中可单独查看天光和反弹光。',
+        fn=function()
+            local state=rm.scene_bake_status()
+            local status=({[-1]='当前区域缺少可用的静态地形，已保留实时光照。',
+                [-2]='区域烘焙或上传失败，已保留实时光照。详见 log.txt。',
+                [1]='正在后台读取或烘焙地图，实时光照仍在运行。',
+                [2]='附近探针已就绪，后台继续计算整个区域。',
+                [3]='当前区域烘焙完成，已保存到本机缓存。',
+                [4]='当前区域已从本机缓存加载。',
+                [5]='烘焙已生效，无法写入缓存，下次会重新计算。'})[state]
+            rm.notify('光照探针', enabled() and (status or '等待进入有效的地图区域。') or '已关闭烘焙或场景光照。')
+        end }
+    rm.setting_action { id='bake_refresh', label='重新烘焙当前区域',
+        help='忽略当前区域旧缓存，后台重算成功后替换。其他区域、设置和存档不受影响。',
+        fn=function()
+            if enabled() and rm.scene_bake_status() ~= 0 then
+                rm.scene_bake_refresh()
+                rm.notify('光照探针','已提交后台重烘焙。')
+            else
+                rm.notify('光照探针','请启用场景光照和异步烘焙并进入地图。')
+            end
+        end }
+    rm.setting_choice { id='scene_45', label='探针显示', default='正常',
+        choices={'正常','烘焙天光','烘焙反弹光'},
+        help='天光越亮表示遮挡越少，反弹光已放大。黑色表示缺少数据或未受光。选正常恢复合成。' }
+else
+    rm.log('warn','地图探针烘焙需要 Scene FX 10 宿主。')
+end
 rm.setting_choice { id='scene_4', label='光照显示', default='合成',
-    choices={'合成','仅间接光','仅遮蔽','左原图 · 右合成','表面法线','仅反射','光追命中','阴影分布'},
+    choices=views,
     help='遮蔽和阴影越亮表示越强。间接光和反射已放大。光追命中只显示硬件射线读到的颜色。' }
 rm.setting_bool { id='scene_25', label='GI 左右对比', default=false,
     help='合成模式下左侧关 GI，右侧开 GI。两侧使用相同的主光、AO、反射与雾效。优先于 RTX 左右对比。' }
 rm.setting_bool { id='scene_22', label='RTX 左右对比', default=false,
     help='请先开启 RTX 并选择合成。左侧为常规光照，右侧为 RTX，同帧对比。' }
-rm.log('info', 'Light Reconstruction 0.7.1 controls ready. Vulkan / MSAA off.')
+rm.log('info', 'Light Reconstruction 0.9.0 controls ready. Vulkan / MSAA off.')
